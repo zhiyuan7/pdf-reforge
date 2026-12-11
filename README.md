@@ -1,6 +1,6 @@
 # PDF 回炉所 · PDF Reforge
 
-将中文或英文、文字型或扫描型 PDF 转换为可搜索、可选择和复制正文的文本 PDF，并重新整理目录、标题、公式、定理与例题的排版。统一入口逐页检查文字层：可靠文字直接提取，扫描页和无法可靠恢复的页面使用 MinerU；英文书可通过 DeepSeek 或火山引擎机器翻译转为中文，最后使用现有 LaTeX 样式排版。原稿、提取数据、翻译和处理记录分别保留，方便对照复核。当前目录与特殊块流程仍主要面向有原书目录的教材。
+将中文或英文、文字型或扫描型 PDF 转换为可搜索、可选择和复制正文的文本 PDF，并重新整理目录、标题、公式、定理与例题的排版。统一入口逐页检查文字层：可靠文字直接提取，扫描页和无法可靠恢复的页面使用 MinerU；英文书统一通过 DeepSeek 转为中文，最后使用现有 LaTeX 样式排版。原稿、提取数据、翻译和处理记录分别保留，方便对照复核。当前目录与特殊块流程仍主要面向有原书目录的教材。
 
 ## 一、效果展示
 
@@ -44,11 +44,11 @@
 
 转换节选时可在配置中设置 `"publication_scope": "excerpt"`，省去自动添加的整书目录；原文中的目录位置仍保留。默认 `"book"` 保持整书排版，基准节选自动使用 `"excerpt"`。
 
-使用火山引擎文本翻译时，在 `.env` 配置 `VOLCENGINE_ACCESS_KEY_ID` 和 `VOLCENGINE_SECRET_ACCESS_KEY`，并在独立书籍配置中设置 `"translation_service": {"provider": "volcengine"}`。这是需要 AK/SK 签名的 TranslateText 接口，不能使用单串 IAM API Key。版面与公式识别仍使用原有模型；正文和目录翻译使用火山引擎，不会静默切回其他译者。可在 `translation_service.glossary` 中提供英文到中文术语词表；公式、编号、链接与表格标签有完整性校验，翻译缓存及断点绑定来源与服务。
-
-火山翻译按源字符计费，超出免费额度为49元/百万字符（2026-10-29核对[官方计费](https://docs.volcengine.com/docs/MachineTranslation/Productbilling?lang=zh)）。默认按收费上限预留；只有核实账户当月剩余额度后，才在本机配置 `translation_service.free_quota` 的 `month`（如 `2026-10`）、`characters`（剩余免费字符数，不超过200万）和 `evidence`。额度按AK标识的哈希与月份持久记录在共用账本中，重试和无返回调用仍消耗保守额度，缓存命中不再次计费；跨月不会沿用旧的额度声明。
+正文和目录翻译统一使用 DeepSeek，在 `.env` 配置 `DEEPSEEK_API_KEY`。`translation_service.provider` 仅接受 `deepseek`；可在 `translation_service.glossary` 中提供英文到中文术语词表。公式、编号、链接与表格标签有完整性校验，翻译缓存和断点绑定来源、模型、术语词表与生成设置。
 
 默认费用保护为每次调用和每个输入文件累计各 8 元、北京时间每日累计 48 元，设置位于 `book_config.json` 的 `budget`。调用前按完整模型上下文、最大输出和峰价预留最坏费用，成功返回用量后再结算；未知账单和中断调用保留预留，多个进程及断点续跑共用 SQLite 账本。美元报价使用 8 元人民币的保守换算上限（非实时汇率），费用记录仍以服务商账单为准。预算不足会停止付费步骤并保留检查点。不要删除账本规避上限。Docker 账本保存在宿主机 `output/docker/budget.sqlite3`。
+
+用户明确授权将某类任务费用从本书累计限额中排除时，可在该书独立配置的 `budget.book_exempt_tasks` 中列出精确任务名，例如 `["translate-book-zh"]`。默认没有豁免。获授权的新调用仍使用原书 SHA 和原账本，单次、每日限制及未知费用预留照常生效；豁免费用在 `book_budget_exemptions` 表中单独标记，历史账项不变。
 
 ## 二、安装方法
 

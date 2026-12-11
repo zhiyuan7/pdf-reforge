@@ -20,6 +20,59 @@ def index_for(rows):
 
 
 class ListLayoutTests(unittest.TestCase):
+    def test_complete_list_item_retains_hanging_indent_beside_its_note(self):
+        index=index_for([('1。第一条。','text',.15,'text'),
+                         ('2。第二条带有较长的解释。','text',.15,'text'),
+                         ('旁注释义','text',.9,'aside_text')])
+        row=dict(method='explicit_geometric_side_note',main_range=index.prefix[1:3],
+                 note_ranges=[index.prefix[2:4]],note_colors=[None],widths=[.8,.15],main_left=True)
+        before=deepcopy(index.source)
+        for defect in ['none','partial','prefix','label_edit']:
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as name:
+                current=deepcopy(row);corrections=[]
+                if defect=='partial':current['main_range'][0]+=1
+                if defect=='prefix':current['prose_prefix_range']=index.prefix[:2]
+                if defect=='label_edit':
+                    corrections=[dict(atom='a1',start_offset=0,end_offset=1,expected='2',replacement='三')]
+                renderer=Renderer(index,dict(corrections=corrections,joins=[],exclusions=[],bold_spans=[]),
+                                  [],[],Path(name))
+                tex=renderer.wrapped_figure_tex(current)
+                self.assertEqual(tex.count(r'\BookListBegin'),int(defect=='none'))
+                if defect=='none':
+                    self.assertEqual(tex.count('2。'),1)
+                    self.assertIn('第二条带有较长的解释。',tex)
+                    self.assertIn('旁注释义',tex)
+                self.assertEqual(index.source,before)
+
+    def test_translated_four_item_list_keeps_both_rows_in_final_block(self):
+        for punctuation in ['。', '．', '、', '. ']:
+            with self.subTest(punctuation=punctuation):
+                index=index_for([(f'1{punctuation}第一条性质。', 'text', .15, 'text'),
+                                 (f'2{punctuation}第二条性质。', 'text', .15, 'text'),
+                                 (f'3{punctuation}第三条性质。\n4{punctuation}第四条性质。', 'text', .15, 'text')])
+                before=deepcopy(index.source)
+                with tempfile.TemporaryDirectory() as name:
+                    renderer=Renderer(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[]),
+                                      [],[],Path(name))
+                    tex=''.join(renderer.render())
+                self.assertEqual(tex.count(r'\hangafter=1'),2)
+                self.assertEqual(tex.count(r'\BookListBegin'),2)
+                for n in range(1,5):
+                    label=f'{n}{punctuation.strip()}'
+                    self.assertEqual(tex.count('{'+label+'}') if n<=2 else
+                                     tex.count(label+(' ' if punctuation=='. ' else '')+
+                                               ('第三' if n==3 else '第四')),1)
+                self.assertEqual(sum(r['end']-r['start'] for r in renderer.ledger),index.prefix[-1])
+                self.assertEqual(set(renderer.source_anchors),set(index.ids))
+                self.assertEqual(index.source,before)
+
+    def test_chinese_numbered_labels_need_consecutive_peers_or_rows(self):
+        for text in ['3。孤立的数字。', '3。性质。\n5。不同编号。',
+                     '正文。\n3。性质。\n4。其他性质。', '3.14不是列表。']:
+            index=index_for([(text,'text',.15,'text')])
+            self.assertFalse(list_paragraphs(index))
+            self.assertFalse(multiline_list_rows(index))
+
     def test_deleted_terminal_atom_still_closes_list_and_keeps_source_anchor(self):
         index=index_for([('1. First item.\n2. Second item', 'text', .15, 'text'),
                          ('x=1.', 'math', .15, 'text'), ('.', 'text', .15, 'text')])

@@ -7,7 +7,79 @@ from collections import defaultdict
 import re
 
 
-LABEL = re.compile(r'^\s*(?P<label>[•◦▪‣]|(?P<number>\d+)[.)]|\([a-zA-Z0-9]+\)|[a-zA-Z]\))(?=\s)')
+# Chinese translation can preserve a numbered label using full-width
+# punctuation without inserting an English word space. Still require either
+# an aligned consecutive peer or literal consecutive rows below.
+CJK = r'[\u3400-\u9fff]'
+NUMBER_END = r'(?:[.)](?=\s)|[。．、](?=[ \t]*'+CJK+'))'
+LABEL = re.compile(r'^\s*(?P<label>(?P<number>\d+)'+NUMBER_END+
+                   r'|(?:[•◦▪‣]|\([a-zA-Z0-9]+\)|[a-zA-Z]\))(?=\s))')
+
+
+def compact_numbered_lists(index, styles, barriers=(), skipped=(), changed_atoms=()):
+    """Keep a complete, short numbered list across separate source groups.
+
+    Consecutive labels and compact aligned geometry must describe the entire
+    run. Do not select a short prefix of a long list or cross another owner.
+    """
+    groups = list(index.groups)
+    chains, chain = [], []
+    for group in groups:
+        positions = index.groups[group]
+        lo, hi = index.prefix[positions[0]], index.prefix[positions[-1]+1]
+        match = LABEL.match(index.text(lo,hi))
+        if not match or match['number'] is None:
+            if chain:
+                chains.append(chain)
+            chain = []
+            continue
+        style = styles.get(group)
+        row = dict(style or dict(group=group,lo=lo,hi=hi,label=match['label'],
+                                 page=index.atoms[positions[0]]['page']))
+        row['eligible'] = bool(style and not style['continuation'])
+        if chain and (row['lo'] != chain[-1]['hi']
+                      or int(re.match(r'\d+', row['label'])[0]) !=
+                         int(re.match(r'\d+', chain[-1]['label'])[0])+1):
+            chains.append(chain)
+            chain = []
+        chain.append(row)
+    if chain:
+        chains.append(chain)
+    changed = set(changed_atoms)
+    result = []
+    for chain in chains:
+        if (not 2 <= len(chain) <= 6 or any(not row['eligible'] for row in chain)
+                or int(re.match(r'\d+', chain[0]['label'])[0]) != 1):
+            continue
+        atoms = [index.atoms[p] for row in chain for p in index.groups[row['group']]]
+        boxes = [row['source_bbox'] for row in chain]
+        if (any(a['kind'] != 'text' or a['id'] in changed or a.get('recovery_issue') for a in atoms)
+                or any(row['page'] != chain[0]['page'] for row in chain)
+                or any(not 0 < b[3]-b[1] <= .03 or b[2] <= b[0] for b in boxes)
+                or boxes[-1][3]-boxes[0][1] > .18
+                or any(b[1] < a[3] or b[1]-a[3] > .035 for a,b in zip(boxes,boxes[1:]))
+                or any(abs(b[0]-boxes[0][0]) > .012 for b in boxes)
+                or any(len(index.text(row['lo'],row['hi']).strip()) > 48 for row in chain)):
+            continue
+        lo, hi = chain[0]['lo'], chain[-1]['hi']
+        previous = groups.index(chain[0]['group'])-1
+        if previous >= 0:
+            intro = [index.atoms[p] for p in index.groups[groups[previous]]]
+            text = ''.join(a['content'] for a in intro).strip()
+            box = intro[0].get('block_bbox') or intro[0].get('bbox')
+            if (box and intro[0]['page'] == chain[0]['page'] and 0 < len(text) <= 240
+                    and text.endswith((':','：')) and 0 <= boxes[0][1]-box[3] <= .035
+                    and boxes[-1][3]-box[1] <= .24
+                    and all(a['kind'] == 'text' and a['role'] == 'text'
+                            and a['id'] not in changed and not a.get('recovery_issue') for a in intro)):
+                lo = index.prefix[index.groups[groups[previous]][0]]
+        if (any(lo < p < hi for p in barriers)
+                or any(a < hi and lo < b for a,b,*_ in skipped)):
+            continue
+        result.append(dict(method='compact_numbered_source_list', keep_lo=lo, list_hi=hi,
+                           groups=[row['group'] for row in chain],
+                           keep_baselines=2*len(chain)+4))
+    return result
 
 
 def multiline_list_rows(index, barriers=(), skipped=(), changed_atoms=(), corrections=()):
@@ -25,7 +97,8 @@ def multiline_list_rows(index, barriers=(), skipped=(), changed_atoms=(), correc
                 or any(a['kind'] not in {'text', 'math'} or a['id'] in changed_atoms for a in atoms)):
             continue
         proxy = ''.join(a['content'] if a['kind']=='text' else 'X'*a['length'] for a in atoms)
-        matches = list(re.finditer(r'(?m)^[ \t]*(\d+)[.)](?=[ \t]+\S)', proxy))
+        matches = list(re.finditer(r'(?m)^[ \t]*(\d+)(?:[.)](?=[ \t]+\S)'
+                                  r'|[。．、](?=[ \t]*'+CJK+'))', proxy))
         if (len(matches) < 2 or proxy[:matches[0].start()].strip()
                 or any(int(b[1]) != int(a[1])+1 for a,b in zip(matches,matches[1:]))):
             continue
@@ -69,7 +142,7 @@ def multiline_list_rows(index, barriers=(), skipped=(), changed_atoms=(), correc
     return rows
 
 
-def list_paragraphs(index):
+def list_paragraphs(index, continuations=()):
     groups = []
     for group, positions in index.groups.items():
         atoms = [index.atoms[p] for p in positions]
@@ -85,6 +158,12 @@ def list_paragraphs(index):
                            lo=index.prefix[positions[0]], hi=index.prefix[positions[-1]+1]))
     # A bare "1." may be prose. Require another aligned ordered item; explicit
     # bullet glyphs are unambiguous and do not need a neighbouring item.
+    # Cross-page rows carry independently verified native marker/column and
+    # next-item evidence. This supplies the peer missing on the initial page.
+    continued = {r['left']:r['source_hanging_number']['label'] for r in continuations
+                 if r.get('source_hanging_number')}
+    continued.update({r['source_hanging_number']['next_atom']:r['source_hanging_number']['next_label']
+                      for r in continuations if r.get('source_hanging_number')})
     labels = []
     for n, row in enumerate(groups):
         match = row.get('match')
@@ -92,7 +171,8 @@ def list_paragraphs(index):
             continue
         label = match['label']
         if label[0].isdigit():
-            if not any(other.get('match') and other['match']['number']
+            proven = continued.get(row['atoms'][-1]['id']) == label
+            if not proven and not any(other.get('match') and other['match']['number']
                        and other['page'] == row['page'] and other['panel'] == row['panel']
                        and abs(other['box'][0]-row['box'][0]) < .012
                        and abs(int(other['match']['number'])-int(match['number'])) == 1

@@ -11,6 +11,50 @@ from book_pipeline.ingestion.panels import intersection_fraction
 from book_pipeline.publishing.native_lateral import native_groups
 
 
+def native_table_captions(index, registry=(), exclusions=(), changed=()):
+    """Keep a complete short table with its separate native caption below it."""
+    from book_pipeline.publishing.latex import table_tex
+    groups = native_groups(index, allow_ocr=True)
+    result = []
+    for n, group in enumerate(groups):
+        atoms = group['atoms']
+        if atoms[0]['kind'] != 'table':
+            continue
+        table = dict(group, atoms=atoms[:1],bbox=atoms[0]['bbox'],
+                     hi=index.prefix[index.ids[atoms[0]['id']]+1])
+        if len(atoms)>1:
+            caption = dict(group,atoms=atoms[1:],lo=table['hi'],
+                bbox=[min(a['bbox'][0] for a in atoms[1:]),min(a['bbox'][1] for a in atoms[1:]),
+                      max(a['bbox'][2] for a in atoms[1:]),max(a['bbox'][3] for a in atoms[1:])])
+        elif n+1<len(groups):
+            caption=groups[n+1]
+        else:
+            continue
+        if (any(a.get('extraction_method')!='native'
+                and a.get('ocr_table_recovery') not in {
+                    'native_visible_column_lists_v1', 'reviewed_native_wrapped_table_v1'}
+                for a in [*table['atoms'],*caption['atoms']])
+                or table['hi'] != caption['lo'] or table['page'] != caption['page']
+                or any(a['kind'] not in {'text','math'} or a['role'] not in
+                       {'table_caption','image_caption','chart_caption'} for a in caption['atoms'])
+                or any(a['id'] in changed or a.get('recovery_issue') or a.get('source_panel')
+                       for a in [*table['atoms'],*caption['atoms']])):
+            continue
+        b,c = table['bbox'],caption['bbox']
+        lo,hi = table['lo'],caption['hi']
+        if (not 0 <= c[1]-b[3] <= .08 or c[3]-b[1] > .45
+                or min(b[2],c[2])-max(b[0],c[0]) < .5*min(b[2]-b[0],c[2]-c[0])
+                or any(r['lo'] < hi and lo < r['hi'] for r in [*registry,*exclusions])):
+            continue
+        tex = table_tex(table['atoms'][0]['content'])
+        if tex is None or r'\begin{longtable}' in tex:
+            continue
+        result.append(dict(method='native_table_with_following_caption',lo=lo,hi=hi,
+            table_range=[table['lo'],table['hi']],caption_range=[caption['lo'],caption['hi']],
+            page=table['page']+1,bbox=b,targets=[]))
+    return result
+
+
 def native_ruled_tables(index, registry=(), exclusions=()):
     import pymupdf
     source = index.source.get('source_pdf')

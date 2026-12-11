@@ -1,0 +1,72 @@
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import pymupdf
+
+from book_pipeline.ingestion.native_paragraphs import split_indented_math_paragraphs
+
+
+class IndentedMathParagraphTests(TestCase):
+    def source(self):
+        texts = ['A formula ', 'x', '2', ' finishes this sentence.',
+                 'A new paragraph begins with ordinary prose',
+                 'and wraps back to the common column edge',
+                 'before ending independently.']
+        xs = [.15,.30,.315,.33,.175,.15,.15]
+        ys = [.2,.2,.196,.2,.217,.232,.247]
+        rights = [.29,.314,.322,.59,.78,.78,.53]
+        lookup = {str(n):dict(id=str(n),line=max(0,n-3),text=t,size=7 if n==2 else 10,
+                     origin=[x,y],bbox=[x,y-.012,right,y+.003],
+                     font='CMMI7' if n==2 else 'Roman',color=0)
+                  for n,(t,x,y,right) in enumerate(zip(texts,xs,ys,rights))}
+        parts = [dict(kind='text',spans=['0']),dict(kind='math',spans=['1','2'],latex='x^2'),
+                 dict(kind='text',spans=['3','4','5','6'])]
+        return [dict(type='text',bbox=[.15,.188,.78,.25],parts=parts)],lookup
+
+    def test_indentation_recovers_a_real_boundary_after_inline_math(self):
+        rows,ink=self.source();before=deepcopy((rows,ink))
+        result=split_indented_math_paragraphs(rows,ink)
+        self.assertEqual((rows,ink),before)
+        self.assertEqual(len(result),2)
+        self.assertEqual(result[0]['parts'][1],rows[0]['parts'][1])
+        self.assertEqual(result[1]['parts'],[dict(kind='text',spans=['4','5','6'])])
+        self.assertEqual(result[1]['native_paragraph_start']['first_span'],'4')
+        self.assertEqual([s for r in result for p in r['parts'] for s in p['spans']],list(ink))
+
+    def test_uncertain_indent_sentence_grid_column_and_math_ownership_abstain(self):
+        for defect in ['no_indent','excess_indent','unfinished','lowercase','short_start',
+                       'no_wrap','line_gap','size','color','missing','caption','list','math_crossing']:
+            with self.subTest(defect=defect):
+                rows,ink=self.source()
+                if defect=='no_indent':ink['4']['bbox'][0]=.15
+                if defect=='excess_indent':ink['4']['bbox'][0]=.25
+                if defect=='unfinished':ink['3']['text']=' remains unfinished'
+                if defect=='lowercase':ink['4']['text']='and continues the same sentence'
+                if defect=='short_start':ink['4']['bbox'][2]=.65
+                if defect=='no_wrap':ink['5']['bbox'][0]=.175
+                if defect=='line_gap':ink['4']['origin'][1]=.223
+                if defect=='size':ink['4']['size']=13
+                if defect=='color':ink['4']['color']=255
+                if defect=='missing':ink['2'].pop('bbox')
+                if defect=='caption':rows[0]['type']='image_caption'
+                if defect=='list':ink['4']['text']='1. A numbered item'
+                if defect=='math_crossing':
+                    rows[0]['parts']=[dict(kind='text',spans=['0']),
+                        dict(kind='math',spans=['1','2','3','4'],latex='x^2'),
+                        dict(kind='text',spans=['5','6'])]
+                self.assertEqual(split_indented_math_paragraphs(rows,ink),rows)
+
+    def test_native_ingestion_keeps_the_proven_paragraph_and_math_parts(self):
+        from book_pipeline.ingestion.native import native_page
+        rows,ink=self.source();client=Mock();client.ask.return_value=dict(blocks=rows)
+        with TemporaryDirectory() as name,pymupdf.open() as pdf:
+            page=pdf.new_page(width=500,height=700)
+            with patch('book_pipeline.ingestion.native.review_hyphens',return_value=(ink,set(),{})):
+                result=native_page(page,list(ink.values()),client,Path(name),72)
+        self.assertEqual(len(result['blocks']),2)
+        self.assertIn('native_paragraph_start',result['blocks'][1])
+        self.assertEqual([v['content'] for v in result['blocks'][0]['content'] if v['type']=='equation_inline'],['x^2'])
+        self.assertNotIn('new paragraph',str(result['blocks'][0]))

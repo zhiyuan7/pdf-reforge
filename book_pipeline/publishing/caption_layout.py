@@ -12,6 +12,45 @@ from book_pipeline.structure.headings import valid_box
 from book_pipeline.structure.numbered import CAPTION_ROLES
 
 METHOD = 'cpu_observed_caption_geometry_v1'
+URL_TEXT = re.compile(r'(?:https?://|www\.)[^\s<>(){}，。；：、]+')
+
+
+def caption_text_tex(text, escape_text):
+    """Allow long addresses to wrap without orphaning their last few glyphs."""
+    result, cursor = [], 0
+    for match in URL_TEXT.finditer(text):
+        value = match[0]
+        result.append(escape_text(text[cursor:match.start()]))
+        if value.isascii() and len(value) > 24:
+            # Keep a bounded ASCII tail together, rather than the whole
+            # address. Its text and punctuation remain literal.
+            result.extend((escape_text(value[:-12]), r'\allowbreak{}\mbox{',
+                           escape_text(value[-12:]), '}'))
+        else:
+            result.append(escape_text(value))
+        cursor = match.end()
+    result.append(escape_text(text[cursor:]))
+    return ''.join(result)
+
+
+def caption_panel_range_tex(text, escape_text):
+    """Keep a complete prose panel range on one line without changing text.
+
+    Match only a short lowercase range at a word/sentence boundary. Formula
+    leaves never pass through this escaper; URLs and identifier suffixes do
+    not establish a panel marker.
+    """
+    result, cursor = [], 0
+    urls = [m.span() for m in URL_TEXT.finditer(text)]
+    for match in re.finditer(r'(?<![^\s。;；:：])[a-z][–-][a-z]\)', text):
+        if (match[0][0] >= match[0][2]
+                or any(a <= match.start() < z for a, z in urls)):
+            continue
+        result.extend((caption_text_tex(text[cursor:match.start()], escape_text),
+                       r'\mbox{' + escape_text(match[0]) + '}'))
+        cursor = match.end()
+    result.append(caption_text_tex(text[cursor:], escape_text))
+    return ''.join(result)
 
 
 def caption_separator(left, right):

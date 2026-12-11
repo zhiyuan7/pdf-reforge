@@ -64,6 +64,21 @@ class FeedbackLayoutTests(unittest.TestCase):
                 if defect=='missing':Path(index.source['source_pdf']).unlink()
                 self.assertEqual(mixed_run_in_title_spans(index,barriers,changed),[])
 
+    def test_short_translated_run_in_body_uses_display_width_and_live_fonts(self):
+        for body, bold, expected in [('梯度下降步骤为：', False, True),
+                                     ('ABC', False, False),
+                                     ('梯度下降步骤为：', True, False)]:
+            with self.subTest(body=body, bold=bold), tempfile.TemporaryDirectory() as name:
+                index=self.mixed(Path(name),body_bold=bold)
+                index=SourceIndex({**index.source, 'atoms':[
+                    dict(index.atoms[0],content='隐式正则化：'+body,
+                         length=len('隐式正则化：'+body))]})
+                rows=mixed_run_in_title_spans(index)
+                self.assertEqual(bool(rows),expected)
+                if expected:
+                    self.assertEqual(index.text(rows[0]['mid'],rows[0]['hi']),body)
+                    self.assertEqual(recognized_heading_registry(index),[])
+
     def margin(self, root, size=7):
         path=root/'source.pdf'
         with pymupdf.open() as pdf:

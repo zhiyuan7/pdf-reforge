@@ -8,7 +8,7 @@ from book_pipeline.ingestion.native import annotate_panels, normalize_marginals
 from book_pipeline.ingestion.ocr_cache import validate_ocr_cache
 from book_pipeline.ingestion.source import load_source, safe_asset
 
-METHOD = 'verified_native_cpu_assembly_v1'
+METHOD = 'verified_native_cpu_assembly_v2'
 
 
 def assemble_source(pdf, native, ocr_directories, output, config, *, allow_partial=False):
@@ -80,6 +80,8 @@ def assemble_source(pdf, native, ocr_directories, output, config, *, allow_parti
     with pymupdf.open(pdf) as document:
         for number, page in pages.items():
             annotate_panels(document[number-1], page['blocks'])
+            from book_pipeline.ingestion.missing_margin_references import recover_missing_margin_references
+            page['blocks'] = recover_missing_margin_references(document[number-1], page['blocks'])
     normalize_marginals(list(pages.values()))
     for original, relative, expected_sha in assets:
         target = output/relative

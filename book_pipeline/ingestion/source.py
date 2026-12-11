@@ -8,7 +8,7 @@ import re
 
 from book_pipeline.config import digest, read
 
-MATERIALIZATION_METHOD = 'source_roles_and_equation_assets_roundtrip_v7'
+MATERIALIZATION_METHOD = 'source_roles_equation_assets_and_links_roundtrip_v8'
 
 
 def selected_pages(spec, page_count):
@@ -41,6 +41,82 @@ def safe_asset(directory, name):
     if not path.is_relative_to(Path(directory).resolve()) or not path.is_file():
         raise ValueError("Missing or unsafe MinerU asset: " + name)
     return str(path)
+
+
+def block_leaves(block):
+    """One traversal for stable atoms and inherited hyperlink ownership.
+
+    URLs remain derived metadata: the saved middle hash already binds them.
+    Adding them to atoms would invalidate existing exact-text/style reviews
+    even though none of their bytes or offsets changed.
+    """
+    leaves = []
+    def visit(node, inherited_role, inherited_bbox=None, inherited_url=None):
+        if isinstance(node, str):
+            if node:
+                leaves.append(('text', node, dict(bbox=inherited_bbox, source_url=inherited_url), inherited_role))
+        elif isinstance(node, list):
+            for child in node:
+                visit(child, inherited_role, inherited_bbox, inherited_url)
+        elif isinstance(node, dict):
+            role = node.get('type', inherited_role)
+            bbox = node.get('bbox') if node.get('bbox') is not None else inherited_bbox
+            url = node.get('url') if role == 'hyperlink' else inherited_url
+            meta = {**node, 'bbox': bbox, 'source_url': url}
+            if role in ('equation_inline', 'inline_equation'):
+                leaves.append(('math', flatten(node), meta, inherited_role))
+            elif role == 'equation':
+                leaves.append(('display_math', flatten(node), meta, role))
+            elif role in ('image_body', 'chart_body'):
+                leaves.append(('image', '', meta, role))
+            elif role == 'table_body':
+                leaves.append(('table', flatten(node), meta, role))
+            elif isinstance(node.get('content'), str):
+                if node['content']:
+                    leaves.append(('text', node['content'], meta,
+                                   inherited_role if role in {'text', 'hyperlink'} else role))
+            else:
+                visit(node.get('content', ''), inherited_role if role in {'text', 'hyperlink'} else role, bbox, url)
+    if block['type'] in ('image', 'chart') and isinstance(block.get('content'), str):
+        leaves.append(('image', '', block, block['type']))
+    else:
+        visit(block, block['type'], block.get('bbox'))
+    return leaves
+
+
+def source_hyperlinks(index):
+    """Recover links only from the exact middle revision and matching leaves.
+
+    This also works for page/atom slices and existing saved review sources.
+    Stale files or corrected atom contents cannot lend a URL to another label.
+    """
+    origin = index.source.get('mineru_dir')
+    if not origin:
+        return {}
+    path = Path(origin) / 'middle_json.json'
+    # Formula-band corrections retain the original middle hash while giving
+    # the edited atom view its own stamp. Unchanged leaves still own their
+    # links; replaced formula/prose IDs cannot pass the exact match below.
+    revisions = {index.source.get('mineru_sha256'), index.source.get('original_mineru_sha256')}
+    if not path.is_file() or digest(path) not in revisions:
+        return {}
+    links = {}
+    for page in read(path)['pages']:
+        number = page['page_idx']
+        for block in page.get('blocks', []):
+            group = f"p{number + 1:06d}-b{block['index']:06d}"
+            if group not in index.groups:
+                continue
+            for n, (kind, content, node, role) in enumerate(block_leaves(block)):
+                atom_id = f'{group}-s{n:04d}'
+                if atom_id not in index.ids or kind not in {'text', 'math'}:
+                    continue
+                atom = index.atoms[index.ids[atom_id]]
+                if (node.get('source_url') and atom['page'] == number
+                        and atom['group'] == group and atom['kind'] == kind
+                        and atom['role'] == role and atom['content'] == content):
+                    links[atom_id] = node['source_url']
+    return links
 
 
 def load_source(pdf, mineru_dir, page_spec=None):
@@ -77,35 +153,7 @@ def load_source(pdf, mineru_dir, page_spec=None):
         page_atoms = []
         for block in pages_by_id[number].get("blocks", []):
             group = f"p{number + 1:06d}-b{block['index']:06d}"
-            leaves = []
-            def visit(node, inherited_role, inherited_bbox=None):
-                if isinstance(node, str):
-                    if node:
-                        leaves.append(("text", node, {'bbox': inherited_bbox}, inherited_role))
-                elif isinstance(node, list):
-                    for child in node:
-                        visit(child, inherited_role, inherited_bbox)
-                elif isinstance(node, dict):
-                    role = node.get("type", inherited_role)
-                    bbox = node.get('bbox') if node.get('bbox') is not None else inherited_bbox
-                    meta = {**node, 'bbox': bbox}
-                    if role in ("equation_inline", "inline_equation"):
-                        leaves.append(("math", flatten(node), meta, inherited_role))
-                    elif role == "equation":
-                        leaves.append(("display_math", flatten(node), meta, role))
-                    elif role in ("image_body", "chart_body"):
-                        leaves.append(("image", "", meta, role))
-                    elif role == "table_body":
-                        leaves.append(("table", flatten(node), meta, role))
-                    elif isinstance(node.get('content'), str):
-                        if node['content']:
-                            leaves.append(('text', node['content'], meta, inherited_role if role in {'text','hyperlink'} else role))
-                    else:
-                        visit(node.get("content", ""), inherited_role if role in {'text','hyperlink'} else role, bbox)
-            if block["type"] in ("image", "chart") and isinstance(block.get("content"), str):
-                leaves.append(("image", "", block, block["type"]))
-            else:
-                visit(block, block["type"], block.get('bbox'))
+            leaves = block_leaves(block)
             for i, (kind, content, node, role) in enumerate(leaves):
                 atom = {"id": f"{group}-s{i:04d}", "group": group, "page": number,
                         "kind": kind, "role": role, "block_type": block["type"],
@@ -117,7 +165,7 @@ def load_source(pdf, mineru_dir, page_spec=None):
                     atom['extraction_method'] = method
                 if kind == 'text' and node.get('source_text_runs'):
                     atom['source_text_runs'] = deepcopy(node['source_text_runs'])
-                for key in ('writing_direction', 'ocr_table_recovery', 'recovery_issue', 'source_prose_end_bbox'):
+                for key in ('writing_direction', 'ocr_table_recovery', 'recovery_issue', 'source_prose_end_bbox', 'source_index'):
                     if block.get(key): atom[key] = block[key]
                 if block.get('source_panel'):
                     atom.update(source_panel=block['source_panel'], source_panel_title=block.get('source_panel_title',False))
@@ -260,6 +308,7 @@ def materialize_source(index, directory):
             raise ValueError('Corrected source cache changed')
         return directory
     pages = {page['page']: dict(page_idx=page['page'], blocks=[]) for page in index.source['pages']}
+    hyperlinks = source_hyperlinks(index)
     for positions in index.groups.values():
         first = index.atoms[positions[0]]
         nodes = []
@@ -287,6 +336,8 @@ def materialize_source(index, directory):
             # trip instead of turning a caption variable into body text.
             if atom['kind'] == 'math' and atom['role'] != first['block_type']:
                 node = dict(type=atom['role'], content=[node])
+            if atom['id'] in hyperlinks:
+                node = dict(type='hyperlink', url=hyperlinks[atom['id']], content=[node])
             nodes.append(node)
         page = pages[first['page']]
         block = dict(index=len(page['blocks']), type=first['block_type'],

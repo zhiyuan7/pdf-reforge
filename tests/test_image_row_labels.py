@@ -28,7 +28,7 @@ class ImageRowLabelTests(unittest.TestCase):
                     role='image_caption',block_type='image',content=text,length=len(text),
                     extraction_method='ocr',bbox=[.22,.358,.79,.41],block_bbox=parent_box))
             index=SourceIndex({**index.source,'atoms':atoms,'source_pdf':str(source),
-                'translation':dict(provider='volcengine',target_language='zh')})
+                'translation':dict(provider='deepseek',target_language='zh')})
             audit=write_project(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[]),
                 [],[],dict(title='Translated caption',author=''),{**load_config(),'float_assets':True},root/'latex',sample_mode=True)
             row=next(r for r in audit['source_order_layout'] if r['method']=='horizontal_source_image_row')

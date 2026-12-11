@@ -12,6 +12,96 @@ from book_pipeline.publishing.latex import Renderer
 
 
 class CaptionLayoutTests(unittest.TestCase):
+    def test_panel_ranges_keep_text_and_escape_rules_without_wrapping_identifiers(self):
+        from book_pipeline.publishing.caption_layout import caption_panel_range_tex
+        from book_pipeline.publishing.latex import escape
+        text = '图注。a–b) 圆形；c-d) 椭圆。e–f) 完整形式 & 比较。'
+        tex = caption_panel_range_tex(text, escape)
+        for marker in ['a–b)', 'c-d)', 'e–f)']:
+            self.assertIn(r'\mbox{'+marker+'}', tex)
+        self.assertIn(r'\&', tex)
+        for text in ['x-y', 'a–b', 'F-G)', 'f–e)', 'name-a-b)', 'name.a-b)',
+                     '短网址 https://x.y']:
+            self.assertEqual(caption_panel_range_tex(text, escape), escape(text))
+        for text in ['https://host/a-b)', 'https://host:90:a-b)']:
+            self.assertNotIn(r'\mbox{a-b)}', caption_panel_range_tex(text, escape))
+
+    def test_caption_address_tail_is_literal_and_body_breaks_are_unchanged(self):
+        from book_pipeline.publishing.caption_layout import caption_panel_range_tex
+        from book_pipeline.publishing.latex import escape
+        address = 'https://example.org/a_b?q=5&x=8#end.'
+        value = caption_panel_range_tex('出处 '+address+'。a–b) 比较。', escape)
+        self.assertIn(r'\mbox{'+escape(address[-12:])+'}', value)
+        self.assertIn(r'\mbox{a–b)}', value)
+        self.assertIn(escape(address[:-12]), value)
+        self.assertNotIn(r'\mbox', escape(address))
+        self.assertEqual(caption_panel_range_tex('https://例子.中国/甲乙丙丁', escape),
+                         escape('https://例子.中国/甲乙丙丁'))
+
+    def test_pdf_address_tails_do_not_form_tiny_last_lines(self):
+        from book_pipeline.config import executable, load_config
+        from book_pipeline.publishing.latex import write_project
+        from book_pipeline.publishing.compiler import compile_project
+        address = 'https://example.org/long-path/image-model/.'
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            atoms = [dict(id='cap'+str(n), group='g'+str(n), page=0, kind='text',
+                          role='image_caption', block_type='image',
+                          content='来源说明。'*n+address, bbox=[.1,.2,.8,.3])
+                     for n in range(1,9)]
+            for a in atoms:a['length']=len(a['content'])
+            index=SourceIndex(dict(atoms=atoms,source_page_count=1));before=deepcopy(index.source)
+            project=root/'latex'
+            audit=write_project(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[]),
+                [],[],dict(title='图注网址断行'),load_config(),project,sample_mode=True)
+            self.assertTrue(audit['coverage_complete'])
+            self.assertEqual(index.source,before)
+            result=compile_project(project,{t:executable(t) for t in ('xelatex','latexmk')})
+            self.assertTrue(result['success'],result['log_tail'])
+            self.assertEqual(result['warnings'],[])
+            with pymupdf.open(project/'main.pdf') as pdf:
+                lines=[''.join(s['text'] for s in line['spans']) for p in pdf
+                       for b in p.get_text('dict')['blocks'] for line in b.get('lines',[])]
+                self.assertEqual(sum(line.count(address[-12:]) for line in lines),len(atoms))
+                text=''.join(''.join(lines).split())
+                self.assertEqual(text.count(address),len(atoms))
+
+    def test_pdf_panel_range_remains_complete_and_searchable_in_styled_caption(self):
+        from book_pipeline.config import executable, load_config
+        from book_pipeline.publishing.latex import write_project
+        from book_pipeline.publishing.compiler import compile_project
+        from book_pipeline.publishing.raster_styles import METHOD
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            atoms = [dict(id='cap'+str(n), group='g'+str(n), page=0, kind='text',
+                          role='image_caption', block_type='image',
+                          content='图注 '+('这些完整分图说明相同条件。'*n)+'。'+marker+' 仍为同一分图范围。',
+                          bbox=[.1,.2,.8,.3])
+                     for n,marker in enumerate(['a–b)', 'c-d)', 'e–f)'], 1)]
+            for a in atoms:a['length']=len(a['content'])
+            index=SourceIndex(dict(atoms=atoms,source_page_count=1));before=deepcopy(index.source)
+            decisions=dict(corrections=[],joins=[],exclusions=[],bold_spans=[],source_styles={
+                a['id']:[dict(method=METHOD,start=0,end=2,quote='图注',bold=True,italic=False)]
+                for a in atoms})
+            project=root/'latex'
+            audit=write_project(index,decisions,[],[],dict(title='完整分图标签',author=''),
+                                load_config(),project,sample_mode=True)
+            self.assertTrue(audit['coverage_complete'])
+            self.assertEqual(index.source,before)
+            result=compile_project(project,{t:executable(t) for t in ('xelatex','latexmk')})
+            self.assertTrue(result['success'],result['log_tail'])
+            self.assertEqual(result['warnings'],[])
+            with pymupdf.open(project/'main.pdf') as pdf:
+                lines=[''.join(s['text'] for s in line['spans']) for p in pdf
+                       for b in p.get_text('dict')['blocks'] for line in b.get('lines',[])]
+                for marker in ['a–b)', 'c-d)', 'e–f)']:
+                    self.assertEqual(sum(marker in line for line in lines),1)
+                self.assertTrue(set(audit['source_anchors'].values())<=pdf.resolve_names().keys())
+            renderer=Renderer(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[]),
+                              [],[],root,load_config())
+            ordinary={**atoms[0], 'role':'text'}
+            self.assertNotIn(r'\mbox',renderer.source_text_escape(ordinary,'a–b)'))
+
     def atoms(self, root):
         image = root/'image.png'
         pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 60), False)

@@ -58,6 +58,31 @@ class SourceAssemblyTests(unittest.TestCase):
     def assemble(self, **kwargs):
         return assemble_source(self.pdf, self.native, [self.ocr], self.output, self.config, **kwargs)
 
+    def test_ocr_omitted_reference_uses_live_ink_without_changing_export(self):
+        import shutil
+        with pymupdf.open(self.pdf) as doc:
+            p=doc[1]
+            p.insert_text((140,160),'The output distribution describes several predictions.',fontsize=10)
+            p.insert_text((140,174),'Each prediction is modeled independently.',fontsize=10)
+            p.insert_text((465,164),'Problem 7.3',fontsize=8,color=(.2,.4,.6))
+            doc.save(self.root/'revised.pdf')
+        (self.root/'revised.pdf').replace(self.pdf)
+        for path,numbers,native in [(self.native,[1,3],True),(self.ocr,[2],False)]:
+            shutil.rmtree(path); self.write_source(path,numbers,native=native)
+        middle=read(self.ocr/'middle_json.json')
+        middle['pages'][0]['blocks']=[dict(index=5,type='text',
+            bbox=[.23,.18,.75,.22],content=[dict(type='text',content='Saved CPU prose')])]
+        save(self.ocr/'middle_json.json',middle)
+        manifest=read(self.ocr/'manifest.json')
+        manifest['export_hashes']=export_hashes(self.ocr);save(self.ocr/'manifest.json',manifest)
+        original=(self.ocr/'middle_json.json').read_bytes()
+        self.assemble()
+        notes=[b for b in read(self.output/'middle_json.json')['pages'][1]['blocks']
+               if b.get('native_missing_margin_reference')]
+        self.assertEqual(len(notes),1)
+        self.assertEqual(notes[0]['content'][0]['content'],'Problem 7.3')
+        self.assertEqual((self.ocr/'middle_json.json').read_bytes(),original)
+
     def test_full_coverage_preserves_formula_assets_and_originals(self):
         originals = {p:p.read_bytes() for d in (self.native, self.ocr) for p in d.iterdir()}
         result = self.assemble()

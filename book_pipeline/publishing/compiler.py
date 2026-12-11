@@ -30,9 +30,12 @@ def compile_project(project, tools, timeout=600, syntax_only=False):
         raise
     (project / "compile-output.txt").write_text(output, encoding="utf-8")
     log = (project / "main.log").read_text(errors="replace") if (project / "main.log").is_file() else output
+    group_errors = [line.strip() for line in log.splitlines()
+                    if re.search(r'\\end occurred inside a group|\\(end|begin)group.*(missing|extra)', line)]
     warnings = [line.strip() for line in log.splitlines() if re.search(r"Overfull|Missing character|undefined|multiply defined|duplicate", line, re.I)]
+    warnings.extend(group_errors)
     locations = [{"file": m[1], "line": int(m[2])} for m in re.finditer(r"(?:\./)?(chapters/generated-\d+\.tex):(\d+):", log)]
     details = [{"file": m[1], "line": int(m[2]), "message": m[3].strip()}
                for m in re.finditer(r"(?:\./)?(chapters/generated-\d+\.tex):(\d+):\s*([^\n]+)", log)]
-    return {"success": process.returncode == 0 and (project / ("main.xdv" if syntax_only else "main.pdf")).is_file(), "exit_code": process.returncode, "error_locations": locations, "error_details": details,
+    return {"success": process.returncode == 0 and not group_errors and (project / ("main.xdv" if syntax_only else "main.pdf")).is_file(), "exit_code": process.returncode, "error_locations": locations, "error_details": details,
             "warnings": warnings, "log_tail": log[-10000:], "seconds": round(time.monotonic() - started, 2)}

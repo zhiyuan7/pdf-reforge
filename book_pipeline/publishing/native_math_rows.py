@@ -6,6 +6,125 @@ from book_pipeline.ingestion.math_syntax import formula_tags, math_compatibility
 from book_pipeline.structure.headings import valid_box
 
 
+def single_alignment_row(content):
+    """Unwrap one flat aligned row, retaining its relation and final tag."""
+    if len(content) > 600 or math_compatibility(content)[0] != content:
+        return None
+    tags = formula_tags(content)
+    if len(tags) > 1 or (tags and content[tags[0]['end']:].strip()):
+        return None
+    body = (content[:tags[0]['start']] if tags else content).strip()
+    wrapped = re.fullmatch(r'\\begin\{aligned\}(.*?)\\end\{aligned\}', body, re.S)
+    if wrapped:
+        body = wrapped[1].strip()
+    checked = re.sub(r'\\text\{(?:argmin|argmax)\}', '', body)
+    if re.search(r'\\(?:begin|end|text|substack)\b|\\\\|(?<!\\)%', checked):
+        return None
+    depth, relations, cells, i = 0, [], [], 0
+    while i < len(body):
+        if body[i] == '\\':
+            command = re.match(r'\\(?:[A-Za-z]+|.)', body[i:])
+            i += len(command[0]) if command else 1
+            continue
+        if body[i] == '{': depth += 1
+        elif body[i] == '}': depth -= 1
+        elif not depth and body[i] == '=': relations.append(i)
+        elif not depth and body[i] == '&': cells.append(i)
+        if depth < 0: return None
+        i += 1
+    if depth or len(relations) != 1:
+        return None
+    eq = relations[0]
+    continuation = not body[:eq].replace('&', '').strip()
+    if (not body[eq+1:].strip()
+            or (eq and body[eq-1] in '<>!=')
+            or cells != ([eq-1] if wrapped else [])):
+        return None
+    if not wrapped:
+        body = body[:eq] + '&' + body[eq:]
+    return dict(body=body, tag=tags[0]['tex'] if tags else '', wrapped=bool(wrapped),
+                continuation=continuation)
+
+
+def native_aligned_display_runs(index, decisions, barriers=(), skipped=(), *, start=None):
+    """Join split single-row environments only with live equation baselines.
+
+    Existing mathematical bytes and source anchors remain per atom. Nested
+    environments, edits, independent equation numbers and uncertain native
+    geometry retain their ordinary rendering.
+    """
+    pdf_path = index.source.get('source_pdf')
+    if not pdf_path or not Path(pdf_path).is_file(): return []
+    changed = {r['atom'] for r in decisions.get('corrections', [])}
+    changed.update(decisions.get('formula_repairs', {}))
+    barriers = set(barriers)
+    pending, runs = [], []
+    import pymupdf
+    with pymupdf.open(pdf_path) as pdf:
+        def flush():
+            chain = (pending and not pending[0][1]['continuation']
+                     and all(r['continuation'] for _, r in pending[1:]))
+            if (2 <= len(pending) <= 6
+                    and (chain or any(r['wrapped'] for _, r in pending))
+                    and not pending[0][1]['continuation']):
+                atoms = [index.atoms[n] for n, _ in pending]
+                page = pdf[atoms[0]['page']]
+                boxes = [pymupdf.Rect(a['bbox'][0]*page.rect.width, a['bbox'][1]*page.rect.height,
+                                     a['bbox'][2]*page.rect.width, a['bbox'][3]*page.rect.height)
+                         for a in atoms]
+                union = pymupdf.Rect(boxes[0])
+                for b in boxes[1:]: union |= b
+                equals = [(c, s['size']) for b in page.get_text('rawdict')['blocks']
+                          for l in b.get('lines', []) if l.get('dir') == (1., 0.)
+                          for s in l['spans'] for c in s['chars'] if c['c'] == '='
+                          and union.contains(pymupdf.Rect(c['bbox']).tl +
+                                             (pymupdf.Rect(c['bbox']).br-pymupdf.Rect(c['bbox']).tl)*.5)]
+                size = max((s for _, s in equals), default=0)
+                equals = sorted((c for c, s in equals if s >= .85*size), key=lambda c:c['origin'][1])
+                valid = (len(equals) == len(atoms) and union.height <= .25*page.rect.height
+                         and max((c['origin'][0] for c in equals), default=0)
+                         - min((c['origin'][0] for c in equals), default=0) <= .5*size)
+                if valid:
+                    valid = all(box.contains(pymupdf.Point((c['bbox'][0]+c['bbox'][2])/2,
+                                                          (c['bbox'][1]+c['bbox'][3])/2))
+                                for box, c in zip(boxes, equals))
+                    valid &= all(.7*size <= b['origin'][1]-a['origin'][1] <= 4*size
+                                 for a, b in zip(equals, equals[1:]))
+                if valid:
+                    first, last = pending[0][0], pending[-1][0]
+                    runs.append(dict(method='native_split_aligned_display_rows',
+                        lo=index.prefix[first], hi=index.prefix[last+1], page=atoms[0]['page'],
+                        atoms=[a['id'] for a in atoms], rows=len(atoms), environment='align*',
+                        alignment_rows={a['id']:r for a, (_, r) in zip(atoms, pending)},
+                        native_relation_baselines=[c['origin'] for c in equals]))
+            pending.clear()
+
+        first = index.ids[index.address(start)['atom']] if start is not None else 0
+        candidates = index.atoms[first:first+6] if start is not None else index.atoms
+        for n, atom in enumerate(candidates, first):
+            lo, hi = index.prefix[n:n+2]
+            box = atom.get('bbox')
+            row = single_alignment_row(atom['content']) if atom['kind']=='display_math' else None
+            eligible = (row and atom.get('extraction_method') == 'native'
+                and not atom.get('recovery_issue') and atom['id'] not in changed
+                and index.groups[atom['group']] == [n] and valid_box(box)
+                and box[3]-box[1] <= .06 and 0 <= atom['page'] < len(pdf)
+                and not any(lo < b < hi for b in barriers)
+                and not any(a < hi and z > lo for a, z, *_ in skipped))
+            if not eligible:
+                flush(); continue
+            if pending:
+                prev = index.atoms[pending[-1][0]]
+                if (len(pending)==6 or lo in barriers or prev['page']!=atom['page']
+                        or prev.get('source_panel')!=atom.get('source_panel')
+                        or box[1] <= prev['bbox'][1] or box[1]-prev['bbox'][3] > .04):
+                    flush()
+            pending.append((n, row))
+            if row['tag']: flush()
+        flush()
+    return runs
+
+
 def spaced_rows(body):
     """Candidate rows separated by top-level spacing, never inside a group."""
     stack, cuts, i = [], [], 0
@@ -14,7 +133,7 @@ def spaced_rows(body):
         if char == '\\':
             command = re.match(r'\\(?:[a-zA-Z]+|.)', body[i:])
             if command:
-                if command[0] == r'\qquad' and not stack:
+                if command[0] in {r'\quad', r'\qquad'} and not stack:
                     cuts.append((i, i+len(command[0])))
                 i += len(command[0]); continue
         if char in '{[(':
@@ -31,6 +150,26 @@ def spaced_rows(body):
     return [*rows, body[start:]]
 
 
+def _top_level_relations(body):
+    """Locate literal equal signs outside balanced TeX and math groups."""
+    stack, relations, i = [], [], 0
+    while i < len(body):
+        char = body[i]
+        if char == '\\':
+            command = re.match(r'\\(?:[a-zA-Z]+|.)', body[i:])
+            i += len(command[0]) if command else 1
+            continue
+        if char in '{[(':
+            stack.append(char)
+        elif char in '}])':
+            if not stack or stack.pop() != {'}': '{', ']': '[', ')': '('}[char]:
+                return None
+        elif char == '=' and not stack:
+            relations.append(i)
+        i += 1
+    return None if stack else relations
+
+
 def native_math_rows(atom, content, source_pdf):
     if (atom['kind'] != 'display_math' or atom.get('extraction_method') != 'native'
             or content != atom['content'] or atom.get('recovery_issue')
@@ -45,7 +184,7 @@ def native_math_rows(atom, content, source_pdf):
     if len(tags) > 1 or (tags and content[tags[0]['end']:].strip()):
         return None
     body = content[:tags[0]['start']] if tags else content
-    spacing = False
+    spacing = chain = False
     if r'\\' in body:
         lines = body.strip().split(r'\\')
         # Do not interpret mixed row delimiters or row-spacing arguments.
@@ -56,26 +195,34 @@ def native_math_rows(atom, content, source_pdf):
         if len(lines) == 1:
             lines = spaced_rows(body.strip())
             spacing = len(lines) > 1
+            if not spacing:
+                # A native extractor can flatten a complete derivation without
+                # leaving any row separator. Split only continuation equals;
+                # the original aligned baselines must prove these cuts below.
+                relations = _top_level_relations(body)
+                if (relations and 2 <= len(relations) <= 12
+                        and body[:relations[0]].strip()
+                        and all(not p or body[p-1] not in '<>!=' for p in relations)):
+                    cuts = [0, *relations[1:], len(body)]
+                    lines = [body[a:b] for a, b in zip(cuts, cuts[1:])]
+                    chain = True
     if not 2 <= len(lines) <= 12 or len(body) > 3000:
         return None
-    rows = []
+    rows, domains = [], []
     for line in lines:
-        stack, relations, i = [], [], 0
-        while i < len(line):
-            char = line[i]
-            if char == '\\':
-                command = re.match(r'\\(?:[a-zA-Z]+|.)', line[i:])
-                i += len(command[0]) if command else 1
-                continue
-            if char in '{[(':
-                stack.append(char)
-            elif char in '}])':
-                if not stack or stack.pop() != {'}': '{', ']': '[', ')': '('}[char]:
-                    return None
-            elif char == '=' and not stack:
-                relations.append(i)
-            i += 1
-        if stack or len(relations) != 1:
+        relations = _top_level_relations(line)
+        if relations is None:
+            return None
+        if not relations:
+            # Extraction sometimes serializes the right-hand domain as a
+            # separate line. Its actual baseline must be proved below.
+            domain = re.fullmatch(r'\s*([A-Za-z])\s*\\in\s*\\\{(.+)\\\}\s*', line)
+            if (not domain or not rows or (domains and domains[-1][0] == len(rows)-1)
+                    or not domain[2].strip() or re.search(r'\\(?:text|mathrm)\b', domain[2])):
+                return None
+            domains.append((len(rows)-1, domain[1], line))
+            continue
+        if len(relations) != 1:
             return None
         position = relations[0]
         if not line[position+1:].strip() or (position and line[position-1] in '<>!='):
@@ -91,11 +238,12 @@ def native_math_rows(atom, content, source_pdf):
         b = atom['bbox']
         box = pymupdf.Rect(b[0]*page.rect.width, b[1]*page.rect.height,
                            b[2]*page.rect.width, b[3]*page.rect.height) + (-.75, -.75, .75, .75)
-        equals = [(c['origin'][1], s['size'], c['origin'][0]) for block in page.get_text('rawdict')['blocks']
+        glyphs = [(c, s['size']) for block in page.get_text('rawdict')['blocks']
                   for line in block.get('lines', []) if line.get('dir') == (1., 0.)
-                  for s in line['spans'] for c in s['chars'] if c['c'] == '='
-                  and box.contains(pymupdf.Point((c['bbox'][0]+c['bbox'][2])/2,
+                  for s in line['spans'] for c in s['chars']
+                  if box.contains(pymupdf.Point((c['bbox'][0]+c['bbox'][2])/2,
                                                (c['bbox'][1]+c['bbox'][3])/2))]
+        equals = [(c['origin'][1], size, c['origin'][0]) for c, size in glyphs if c['c'] == '=']
     # Summation limits contain smaller equals signs on their own baselines.
     # Only full-size relations witness equation rows; nested full-size equals
     # still make the evidence ambiguous and retain the conservative fallback.
@@ -112,8 +260,32 @@ def native_math_rows(atom, content, source_pdf):
         return None
     # Spacing alone often denotes side-by-side equations. Recover rows only
     # when every relation is on its own baseline and their x positions align.
-    if spacing and (len(baselines) != len(lines)
+    if (spacing or domains or chain) and (len(baselines) != len(rows)
                     or max(x for _,_,x in equals)-min(x for _,_,x in equals) > .5*size):
         return None
+    if chain and any(not .7*size <= b-a <= 4*size for a, b in zip(baselines, baselines[1:])):
+        return None
+    if chain:
+        # Aligned independent definitions also have one equals per baseline.
+        # A continuation must start at its equals in the original, with no
+        # full-size left-hand expression that a flattened cut would strand
+        # at the end of the preceding row.
+        for y, _, x in sorted(equals)[1:]:
+            if any(c['c'].strip() and s >= .85*size
+                   and abs(c['origin'][1]-y) <= .3*size
+                   and c['origin'][0] < x-.3*size for c, s in glyphs):
+                return None
+    if domains:
+        members = sorted([(c['origin'][1], c['origin'][0]) for c, s in glyphs
+                          if c['c'] == '∈' and s >= .85*size])
+        if len(members) != len(domains):
+            return None
+        for (row, variable, text), (y, x) in zip(domains, members):
+            if (abs(y-baselines[row]) > .25*size or x <= max(e[2] for e in equals)+size
+                    or not any(c['c'] == variable and s >= .85*size
+                               and abs(c['origin'][1]-y) <= .25*size
+                               and 0 < x-c['origin'][0] < 2*size for c, s in glyphs)):
+                return None
+            rows[row] += ' &&' + text
     return r'\begin{aligned}' + r'\\'.join(rows) + r'\end{aligned}' + (
         content[tags[0]['start']:] if tags else '')

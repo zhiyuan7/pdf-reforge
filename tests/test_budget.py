@@ -48,6 +48,45 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(BudgetExceeded):
             BudgetGuard(other, '').reserve('layout', 32768)
 
+    def test_authorized_translation_exemption_does_not_relabel_legacy_charges(self):
+        guard = BudgetGuard(self.config, '')
+        original = guard.reserve_amount('layout', 8)
+        guard.settle_amount(original, 8)
+        self.config['budget']['book_exempt_tasks'] = ['translate-book-zh']
+        translated = guard.reserve_amount('translate-book-zh', 7)
+        guard.settle_amount(translated, 7)
+        with self.assertRaises(BudgetExceeded):
+            guard.reserve_amount('layout', .01)
+        with self.assertRaises(BudgetExceeded):
+            guard.reserve_amount('translate-book-zh-extra', .01)
+        with sqlite3.connect(self.root/'budget.db') as db:
+            self.assertEqual(db.execute('SELECT id,cny,state FROM charges WHERE id=?', (original,)).fetchone(),
+                             (original,8,'settled'))
+            self.assertEqual(db.execute('SELECT charge_id FROM book_budget_exemptions').fetchall(),
+                             [(translated,)])
+            self.assertEqual(db.execute('SELECT DISTINCT job FROM charges').fetchall(), [('book',)])
+
+    def test_exempt_translation_does_not_use_later_layout_book_allowance(self):
+        self.config['budget']['book_exempt_tasks'] = ['translate-book-zh']
+        guard = BudgetGuard(self.config, '')
+        translated = guard.reserve_amount('translate-book-zh', 7)
+        guard.settle_amount(translated, 7)
+        self.assertIsNotNone(guard.reserve_amount('layout', 8))
+
+    def test_translation_exemption_keeps_per_call_and_daily_unknown_limits(self):
+        self.config['budget'].update(book_exempt_tasks=['translate-book-zh'], daily_cny=10)
+        guard = BudgetGuard(self.config, '')
+        with self.assertRaisesRegex(BudgetExceeded, '单次'):
+            guard.reserve_amount('translate-book-zh', 9)
+        token = guard.reserve_amount('translate-book-zh', 8)
+        guard.settle_amount(token)  # Unknown billing remains charged to the day.
+        self.assertIsNotNone(guard.reserve_amount('layout', 2))
+        with self.assertRaisesRegex(BudgetExceeded, '当日累计'):
+            guard.reserve_amount('translate-book-zh', .01)
+        with sqlite3.connect(self.root/'budget.db') as db:
+            self.assertEqual(db.execute('SELECT cny,state FROM charges WHERE id=?', (token,)).fetchone(),
+                             (8,'unknown'))
+
     def test_unknown_usage_keeps_full_reservation(self):
         guard = BudgetGuard(self.config, '')
         for _ in range(2):

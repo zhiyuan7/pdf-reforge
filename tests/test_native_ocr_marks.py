@@ -87,9 +87,14 @@ class NativeOCRMarkTests(unittest.TestCase):
                 load_config(), root/'project', sample_mode=True)
             self.assertEqual([r['kind'] for r in audit['source_order_layout']
                               if r.get('method') == evidence[0]['method']], ['mark'])
-            tex = ''.join(p.read_text() for p in (root/'project'/'chapters').glob('*.tex'))
-            self.assertIn('$x.$', tex)
-            self.assertNotIn('end-source-atom: 1\n.', tex)
+            result = compile_project(root/'project', {t: executable(t) for t in ('xelatex', 'latexmk')})
+            self.assertTrue(result['success'], result['log_tail'])
+            self.assertEqual(result['warnings'], [])
+            with pymupdf.open(root/'project'/'main.pdf') as pdf:
+                text = ''.join(p.get_text() for p in pdf)
+                self.assertRegex(text, r'[x𝑥]\.\s*$')
+                self.assertEqual(text.count('.'), 1)
+                self.assertEqual(sum(len(p.get_image_info()) for p in pdf), 1)
 
     def test_native_and_edited_groups_hidden_ocr_and_unowned_glyphs_abstain(self):
         for scenario in ('native', 'hidden', 'edited', 'exclusion', 'rewritten', 'extra', 'missing_dot', 'panel'):

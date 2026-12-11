@@ -36,6 +36,10 @@ class BudgetGuard:
         with sqlite3.connect(self.path, timeout=60) as db:
             db.execute('CREATE TABLE IF NOT EXISTS charges '
                        '(id TEXT PRIMARY KEY, day TEXT, job TEXT, task TEXT, cny REAL, state TEXT)')
+            # Keep legacy rows, unknown reservations and their six-column schema
+            # intact. An exemption labels only a newly authorized reservation.
+            db.execute('CREATE TABLE IF NOT EXISTS book_budget_exemptions '
+                       '(charge_id TEXT PRIMARY KEY)')
             db.execute('BEGIN IMMEDIATE')
             yield db
 
@@ -69,21 +73,26 @@ class BudgetGuard:
         if not math.isfinite(daily) or daily <= 0:
             raise BudgetExceeded('预算保护：无效的每日限额')
         deadline = time.monotonic() + 2*self.config.get('timeout_seconds', 180)
+        book_exempt = task in self.settings.get('book_exempt_tasks', [])
         while True:
             day = datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
             with self.transaction() as db:
                 spent_day = db.execute("SELECT COALESCE(SUM(cny),0) FROM charges WHERE day=? OR state IN ('reserved','unknown')", (day,)).fetchone()[0]
-                spent_job = db.execute('SELECT COALESCE(SUM(cny),0) FROM charges WHERE job=?', (self.job,)).fetchone()[0]
-                pending_job = db.execute("SELECT COALESCE(SUM(cny),0) FROM charges WHERE job=? AND state='reserved'", (self.job,)).fetchone()[0]
+                book_rows = 'job=? AND id NOT IN (SELECT charge_id FROM book_budget_exemptions)'
+                spent_job = db.execute('SELECT COALESCE(SUM(cny),0) FROM charges WHERE '+book_rows, (self.job,)).fetchone()[0]
+                pending_job = db.execute("SELECT COALESCE(SUM(cny),0) FROM charges WHERE "+book_rows+" AND state='reserved'", (self.job,)).fetchone()[0]
                 pending_day = db.execute("SELECT COALESCE(SUM(cny),0) FROM charges WHERE state='reserved'").fetchone()[0]
                 blocked = [(name, spent, limit, pending) for name, spent, limit, pending in
                            [('单次', 0, self.settings['per_call_cny'], 0),
                             ('本书累计', spent_job, self.settings['per_book_cny'], pending_job),
-                            ('当日累计', spent_day, daily, pending_day)] if spent + amount > limit + 1e-9]
+                            ('当日累计', spent_day, daily, pending_day)]
+                           if not (book_exempt and name == '本书累计') and spent + amount > limit + 1e-9]
                 if not blocked:
                     token = uuid.uuid4().hex
                     db.execute('INSERT INTO charges VALUES (?,?,?,?,?,?)',
                                (token, day, self.job, task, amount, 'reserved'))
+                    if book_exempt:
+                        db.execute('INSERT INTO book_budget_exemptions VALUES (?)', (token,))
                     return token
                 # Release the database lock while another live request settles.
                 # Unknown billing never enables a wait/release cycle.

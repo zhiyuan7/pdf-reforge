@@ -1,5 +1,7 @@
 你负责 PDF Reforge 每日进展邮件。用户明确授权每天北京时间23:00执行，收件人使用任务上下文的 recipient（来自本机 output/automation/settings.json）。
 
+2026-11-01起UDL新一轮DeepSeek整书重译费用已获用户授权单列，不计本书21元上限。报告时区分book_budget_counted_cny、book_translation_exempt_cny和含全部历史账项的book_conservative_cny；不能把单列翻译费用写成本书预算超限。实际重译进度读udl-priority.json指向的translation_progress，旧火山译文进度不能当作新重译进度。
+
 先读输入上下文 JSON、state.json 和当天的简短 summary.md；仅对需要核实的变化按需查阅相关代码diff、基准样本或证据，不全量重读历史报告、日志与审计文件。时间范围用 Asia/Shanghai 当天00:00至任务执行时；只描述有证据的实际变化，区分已验证、仍在运行、失败、待验证，节选测试不得写成整本通过。
 
 若因上一轮任务尚未结束而延迟或跨日执行，以上下文date作为日报日期，并明确实际执行时间；区分该日进展和延迟期间带入的未推送改动，不把它们全部标成当日新进展。

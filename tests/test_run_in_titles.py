@@ -101,3 +101,24 @@ class RunInTitleTests(unittest.TestCase):
                 self.assertLess(label.x1,body.x0)
                 separate=page.search_for('A separate paragraph.')[0]
                 self.assertGreater(separate.y0,body.y1)
+
+    def test_reviewed_plain_label_is_bold_only_on_prefix_in_actual_pdf(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);index=self.source(root,union=True)
+            index.atoms[0].update(role='text',block_type='text')
+            index=SourceIndex(index.source);project=root/'latex'
+            audit=write_project(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[],
+                reviewed_prose_prefix_pages=[1]),[],[],dict(title='Reviewed split prefix',author=''),
+                load_config(),project,sample_mode=True)
+            result=compile_project(project,{t:executable(t) for t in ('xelatex','latexmk')})
+            self.assertTrue(result['success'],result['log_tail'])
+            self.assertTrue(audit['coverage_complete'])
+            with pymupdf.open(project/'main.pdf') as pdf:
+                names=pdf.resolve_names();page=pdf[names['source-0']['page']]
+                label=page.search_for('Method:')[0];body=page.search_for('The estimate')[0]
+                self.assertAlmostEqual(label.y1,body.y1,delta=1)
+                self.assertLess(label.x1,body.x0)
+                traces=page.get_texttrace()
+                self.assertTrue(any(t['flags']&16 and (pymupdf.Rect(t['bbox'])&label).get_area()>0 for t in traces))
+                self.assertTrue(any(not t['flags']&16 and (pymupdf.Rect(t['bbox'])&body).get_area()>0 for t in traces))
+                self.assertFalse(any('Method' in row[1] for row in pdf.get_toc()))

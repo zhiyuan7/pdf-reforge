@@ -83,4 +83,5 @@ def recognized_heading_registry(index, excluded_pages=(), *, running_headers=Non
             heading_level=max(1, level), label=text, name=text,
             start=index.address(lo), end=index.address(hi, True),
             group=block['group'], source_groups=groups, page=block['page'], number=parsed['number']))
-    return result
+    from .native_heading_levels import native_unnumbered_levels
+    return native_unnumbered_levels(index, result)

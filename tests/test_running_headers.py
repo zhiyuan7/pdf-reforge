@@ -11,6 +11,21 @@ from book_pipeline.structure.running_headers import running_header_rows
 
 
 class RunningHeaderTests(unittest.TestCase):
+    def test_embedded_running_head_excludes_only_caption_leaf(self):
+        with tempfile.TemporaryDirectory() as name:
+            index = self.source(Path(name))
+            head = index.atoms[0]
+            head.update(role='image_caption', block_type='image', group='figure')
+            image = dict(id='image', group='figure', page=2, kind='image', role='image_body',
+                         block_type='image', content='', length=1, bbox=[.13,.3,.9,.6])
+            caption = dict(id='caption', group='figure', page=2, kind='text', role='image_caption',
+                           block_type='image', content='图4.2 真正图注', length=10, bbox=[.13,.61,.9,.65])
+            index.source['atoms'] = [head, image, caption, *index.atoms[1:]]
+            index = SourceIndex(index.source)
+            rows = running_header_rows(index)
+            self.assertEqual([(r['lo'],r['hi']) for r in rows], [(0,head['length'])])
+            self.assertFalse(any(r['lo'] <= index.prefix[1] < r['hi'] for r in rows))
+
     def source(self, root, *, rule=True, folios=True, advancing=True, broad=False):
         path = root/'source.pdf'
         with pymupdf.open() as pdf:

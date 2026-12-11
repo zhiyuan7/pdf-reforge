@@ -7,7 +7,7 @@ from .headings import group_blocks, span_for, valid_box
 
 
 def running_header_rows(index):
-    """Return whole source groups confined to a repeated ruled header band.
+    """Return source intervals confined to a repeated ruled header band.
 
     Neither translated text nor a top-of-page coordinate alone establishes a
     header. Require an isolated page numeral, native text on its baseline, a
@@ -25,6 +25,16 @@ def running_header_rows(index):
                         and not index.atoms[n].get('recovery_issue')
                         and not index.atoms[n].get('source_panel') for n in b['indices'])):
             candidates[b['page']-1].append(b)
+    # OCR can attach a running head to a figure as a caption child. Its own
+    # leaf box must prove the same ruled header band; never exclude the whole
+    # mixed group, which also owns the actual image and caption.
+    for n, atom in enumerate(index.atoms):
+        if (atom['kind'] == 'text' and atom['role'] == 'image_caption'
+                and atom.get('block_type') in {'image', 'chart'}
+                and valid_box(atom.get('bbox')) and atom['bbox'][1] < .2
+                and not atom.get('recovery_issue') and not atom.get('source_panel')):
+            candidates[atom['page']].append(dict(group=atom['group'], bbox=atom['bbox'],
+                indices=[n], page=atom['page']+1, leaf_range=[index.prefix[n],index.prefix[n+1]]))
     if not candidates:
         return []
     import pymupdf
@@ -107,7 +117,8 @@ def running_header_rows(index):
                     if not owned or any(abs(c['origin'][1]/page.rect.height-band['baseline'])
                                         > .3*band['size'] for c in owned):
                         continue
-                    lo, hi = index.span(span_for(index, block))
+                    lo, hi = (block['leaf_range'] if 'leaf_range' in block
+                              else index.span(span_for(index, block)))
                     rows.append(dict(method='native_repeated_ruled_running_header',
                         reason='source_marginal', group=block['group'], page=number+1,
                         lo=lo, hi=hi, bbox=block['bbox'], witness_pages=witnesses,

@@ -38,7 +38,7 @@ class EmbeddedPanelLabelTests(unittest.TestCase):
                       bbox=[.2,150/700,.8,.5], extraction_method='ocr', asset=str(root/'image.png')),
                  text('caption', '图2.1 完整的中文图注仍可检索。', [.22,.54,.78,.58])]
         return SourceIndex(dict(source_pdf=str(source), source_page_count=1, atoms=atoms,
-                                translation=dict(provider='volcengine')))
+                                translation=dict(provider='deepseek')))
 
     def test_label_positions_pixels_anchors_and_searchable_caption_in_pdf(self):
         with tempfile.TemporaryDirectory() as name:

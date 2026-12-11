@@ -1,4 +1,24 @@
 """Keep explicit algorithm text and inline mathematics on their source lines."""
+import re
+
+
+def algorithm_heading_keep_lines(atoms):
+    """Protect a complete title/Input/Output preamble and its first step.
+
+    Only explicit algorithm groups reach this helper. Mathematics cannot
+    supply line breaks or labels; it is represented by an opaque placeholder.
+    A missing field, blank line or indentation leaves the source untouched.
+    """
+    lines = ''.join(a['content'] if a['kind'] == 'text' else '\ufffc'
+                    for a in atoms).split('\n')
+    protected = set()
+    for n in range(len(lines)-3):
+        if (re.match(r'^(?:Algorithm(?:\s+\d+(?:\.\d+)*)?|算法\s*\d+(?:\.\d+)*)\s*[:：]\s*\S', lines[n])
+                and re.match(r'^(?:Input|输入)\s*[:：]\s*\S', lines[n+1])
+                and re.match(r'^(?:Output|输出)\s*[:：]\s*\S', lines[n+2])
+                and lines[n+3].strip()):
+            protected.update(range(n, n+3))
+    return protected
 
 
 def algorithm_line_rows(index, registry=(), exclusions=(), changed=(), native_code=()):

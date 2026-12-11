@@ -4,7 +4,7 @@ from copy import deepcopy
 import re
 import unicodedata
 
-METHOD = 'page_footnotes_same_page_unique_v5'
+METHOD = 'page_footnotes_same_page_unique_v6'
 FORMULA_DEDUP_METHOD = 'page_footnote_overlapping_formula_copy_v1'
 MARGINALS = {'header', 'footer', 'page_number'}
 CIRCLED = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳➀➁➂➃➄➅➆➇➈➉❶❷❸❹❺❻❼❽❾❿'
@@ -98,12 +98,18 @@ def native_raised_marker(index, atom, marker, start=None, end=None):
 def native_leading_note_marker(index, block):
     """Separate a tiny raised label from a digit-starting native note body."""
     parts=block['parts']
-    if len(parts)<2 or parts[0]['kind']!='text':return None
-    token=parts[0]['text']
-    if not re.fullmatch(r'[0-9]{1,3}',token):return None
+    if not parts or parts[0]['kind']!='text':return None
+    # A translation can leave the original label attached to a Latin acronym
+    # ("1BERT..."). Only live raised glyphs can separate it from the body;
+    # the leading digits alone are never sufficient evidence.
+    leading=re.match(r'\s*([0-9]{1,3})(?![0-9])',parts[0]['text'])
+    if not leading:return None
+    token=leading[1]
     atom=index.atoms[index.ids[parts[0]['atom']]]
     box=atom.get('block_bbox') or atom.get('bbox');source=index.source.get('source_pdf')
     if atom.get('extraction_method')!='native' or not box or not source:return None
+    from pathlib import Path
+    if not Path(source).is_file():return None
     import pymupdf
     with pymupdf.open(source) as pdf:
         page=pdf[atom['page']]
@@ -124,7 +130,7 @@ def native_leading_note_marker(index, block):
             or following['origin'][1]-first['origin'][1]<following['size']*.15
             or not -.5<=following['bbox'][0]-first['bbox'][2]<=following['size']*.5):return None
     style,number=marker_key(token)
-    start=parts[0]['lo']-block['lo']
+    start=parts[0]['lo']-block['lo']+leading.start(1)
     return dict(text=token,style=style,number=number,start=start,end=start+len(token))
 
 

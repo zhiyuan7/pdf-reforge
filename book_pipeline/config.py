@@ -62,7 +62,9 @@ def load_config(path=None):
         raise ValueError("Unknown book configuration: " + ", ".join(sorted(unknown)))
     config = {**defaults, **custom}
     budget = config.get('budget')
-    if not isinstance(budget, dict) or set(budget) != {'per_call_cny', 'per_book_cny', 'daily_cny', 'usd_to_cny_ceiling', 'context_tokens', 'ledger'}:
+    budget_fields = {'per_call_cny', 'per_book_cny', 'daily_cny', 'usd_to_cny_ceiling', 'context_tokens', 'ledger'}
+    if (not isinstance(budget, dict) or not budget_fields <= set(budget)
+            or set(budget) - budget_fields - {'book_exempt_tasks'}):
         raise ValueError('budget requires call/book/day limits, conversion ceiling, context size and ledger')
     import math
     for name in ('per_call_cny', 'per_book_cny', 'daily_cny', 'usd_to_cny_ceiling', 'context_tokens'):
@@ -71,28 +73,23 @@ def load_config(path=None):
             raise ValueError('budget.' + name + ' must be finite and positive')
     if not isinstance(budget['ledger'], str) or not budget['ledger'].strip():
         raise ValueError('budget.ledger must be a nonempty path')
+    exempt = budget.get('book_exempt_tasks', [])
+    if (not isinstance(exempt, list) or any(not isinstance(task, str) or not task.strip() for task in exempt)
+            or len(set(exempt)) != len(exempt)):
+        raise ValueError('budget.book_exempt_tasks must be a list of unique nonempty task names')
     if config['input_mode'] not in {'auto', 'ocr'}:
         raise ValueError('input_mode must be auto or ocr')
     if config['translation'] not in {'auto', 'off'}:
         raise ValueError('translation must be auto or off')
     service = config.get('translation_service', {'provider': 'deepseek'})
-    if not isinstance(service, dict) or service.get('provider') not in {'deepseek', 'volcengine'}:
-        raise ValueError('translation_service.provider must be deepseek or volcengine')
-    if set(service) - {'provider', 'glossary', 'free_quota'}:
+    if not isinstance(service, dict) or service.get('provider') != 'deepseek':
+        raise ValueError('translation_service.provider must be deepseek')
+    if set(service) - {'provider', 'glossary'}:
         raise ValueError('Unknown translation_service setting')
     glossary = service.get('glossary', {})
     if not isinstance(glossary, dict) or any(not isinstance(k, str) or not k.strip() or
             not isinstance(v, str) or not v.strip() for k, v in glossary.items()):
         raise ValueError('translation_service.glossary requires nonempty term pairs')
-    quota = service.get('free_quota')
-    if quota is not None:
-        import re
-        if (not isinstance(quota, dict) or set(quota) != {'month', 'characters', 'evidence'} or
-                not isinstance(quota['month'], str) or not re.fullmatch(r'\d{4}-(?:0[1-9]|1[0-2])', quota['month']) or
-                isinstance(quota['characters'], bool) or not isinstance(quota['characters'], int) or
-                not 0 <= quota['characters'] <= 2_000_000 or not isinstance(quota['evidence'], str) or
-                not quota['evidence'].strip()):
-            raise ValueError('translation_service.free_quota requires a verified month, character allowance and evidence')
     if config.get('publication_scope','book') not in {'book', 'excerpt'}:
         raise ValueError('publication_scope must be book or excerpt')
     toc_pages = config.get('toc_pages', [])

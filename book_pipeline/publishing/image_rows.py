@@ -1,13 +1,48 @@
 """Keep overlapping source-image rows together at their original proportions."""
 from collections import defaultdict
 from pathlib import Path
+import re
 from unicodedata import east_asian_width
 
 from book_pipeline.structure.headings import valid_box
 from book_pipeline.structure.numbered import CAPTION_ROLES
 
 
-def embedded_panel_label_rows(index, occupied=()):
+def _reviewed_corner_label(index, image, labels, reviewed_pages):
+    """One OCR label can overlap a plot's upper left rather than sit above it.
+
+    Require an explicitly reviewed native page and live small vector ink in
+    the label box. The review establishes the letter; the crop preserves its
+    complete original glyphs instead of printing OCR text above the figure.
+    """
+    if len(labels) != 1 or image['page']+1 not in reviewed_pages:
+        return False
+    label = labels[0]; b = image['bbox']; c = label['bbox']
+    source = index.source.get('source_pdf')
+    if (label['kind'] != 'text' or label['role'] not in CAPTION_ROLES
+            or not re.fullmatch(r'[a-z][).]?', label['content'].strip())
+            or image.get('extraction_method') not in {'native', 'ocr'}
+            or not b[0]-.035 <= c[0] < b[0] or c[2] > b[0]+.02
+            or c[2]-c[0] > .035 or c[3]-c[1] > .035
+            or not b[1]-.02 <= c[1] <= b[1]+.005
+            or not b[1] < c[3] <= b[1]+.03
+            or not source or not Path(source).is_file()):
+        return False
+    import pymupdf
+    with pymupdf.open(source) as pdf:
+        if not 0 <= image['page'] < len(pdf):
+            return False
+        page = pdf[image['page']]
+        if not page.get_text('words'):
+            return False
+        clip = pymupdf.Rect(*(v*(page.rect.width if n % 2 == 0 else page.rect.height)
+                             for n,v in enumerate(c))) + (-.6,-.6,.6,.6)
+        return any('f' in p['type'] and 0 < p['rect'].width <= 16
+                   and 2 <= p['rect'].height <= 20 and clip.contains(p['rect'])
+                   for p in page.get_drawings())
+
+
+def embedded_panel_label_rows(index, occupied=(), *, reviewed_pages=()):
     """Keep short OCR panel labels at their source positions above one image.
 
     Only complete, geometrically isolated image groups qualify. The long
@@ -26,19 +61,20 @@ def embedded_panel_label_rows(index, occupied=()):
         image = images[0]; b = image['bbox']
         labels = [a for a in atoms if index.ids[a['id']] < index.ids[image['id']]]
         tail = [a for a in atoms if index.ids[a['id']] > index.ids[image['id']]]
-        if (len(labels) < 2 or b[2]-b[0] < .2
-                or any(a['kind'] != 'text' or a['role'] not in CAPTION_ROLES
+        corner = _reviewed_corner_label(index, image, labels, reviewed_pages)
+        if (b[2]-b[0] < .2 or not (corner or len(labels) >= 2)
+                or (not corner and any(a['kind'] != 'text' or a['role'] not in CAPTION_ROLES
                        or not b[0]-.004 <= a['bbox'][0] < a['bbox'][2] <= b[2]+.004
                        or not b[1]-.045 <= a['bbox'][1] < b[1]
                        or a['bbox'][3] > b[1]+.004
                        or a['bbox'][3]-a['bbox'][1] > .035
                        or a['bbox'][2]-a['bbox'][0] > .30
-                       or len(a['content'].strip()) > 48 for a in labels)
+                       or len(a['content'].strip()) > 48 for a in labels))
                 or not tail or any(a['role'] not in CAPTION_ROLES
                        or a['bbox'][1] < b[3] or a['bbox'][1] > b[3]+.08 for a in tail)):
             continue
         region = [min(a['bbox'][0] for a in [image, *labels]),
-                  min(a['bbox'][1] for a in labels),
+                  min(a['bbox'][1] for a in [image, *labels]),
                   max(a['bbox'][2] for a in [image, *labels]), b[3]]
         # An independently owned object intersecting the crop makes the
         # attribution ambiguous, even when its OCR reading order is elsewhere.
@@ -48,11 +84,64 @@ def embedded_panel_label_rows(index, occupied=()):
                and min(region[3], a['bbox'][3]) > max(region[1], a['bbox'][1])
                for a in index.atoms):
             continue
-        rows.append(dict(page=image['page'], images=images, embedded_panel_labels=True))
+        rows.append(dict(page=image['page'], images=images, embedded_panel_labels=True,
+                         reviewed_corner_panel_label=corner))
     return rows
 
 
-def detect_image_rows(index):
+def reviewed_stacked_panel_rows(index, occupied=(), *, pages=()):
+    """Recover a reviewed figure-only page split into labeled OCR panels.
+
+    Require one short label per image group, disjoint stacked images and one
+    complete trailing caption. The original crop preserves panel positions;
+    no prose, independent caption or unknown object can be absorbed.
+    """
+    rows=[]
+    for page in set(pages):
+        atoms=[a for a in index.atoms if a['page']+1==page
+               and a['role'] not in {'header','footer','page_number'}]
+        images=[a for a in atoms if a['kind']=='image']
+        if (not 2<=len(images)<=6 or any(a['id'] in occupied for a in images)
+                or any(a.get('recovery_issue') or a.get('source_panel')
+                       or not valid_box(a.get('bbox'))
+                       or a.get('extraction_method') not in {'native','ocr'} for a in atoms)
+                or any(a['kind']!='image' and (a['kind'] not in {'text','math'}
+                       or a['role'] not in CAPTION_ROLES) for a in atoms)
+                or len({a['group'] for a in images})!=len(images)):
+            continue
+        images=sorted(images,key=lambda a:a['bbox'][1])
+        if any(not -.005<=b['bbox'][1]-a['bbox'][3]<=.06
+               or min(a['bbox'][2],b['bbox'][2])-max(a['bbox'][0],b['bbox'][0])
+                   <.7*min(a['bbox'][2]-a['bbox'][0],b['bbox'][2]-b['bbox'][0])
+               for a,b in zip(images,images[1:])):
+            continue
+        labels=[]
+        for image in images:
+            prefix=[a for a in atoms if a['group']==image['group']
+                    and index.ids[a['id']]<index.ids[image['id']]]
+            if len(prefix)!=1:break
+            label=prefix[0];b=image['bbox'];c=label['bbox']
+            if (label['kind']!='text' or not re.fullmatch(r'[a-z][).]?',label['content'].strip())
+                    or not b[0]-.015<=c[0]<=b[0]+.05
+                    or not b[1]-.03<=c[1]<=b[1]+.015
+                    or c[2]-c[0]>.06 or c[3]-c[1]>.035):
+                break
+            labels.append(label)
+        tail=[a for a in atoms if a not in images and a not in labels]
+        if (len(labels)!=len(images) or not tail
+                or len({a['content'].strip()[0] for a in labels})!=len(labels)
+                or len({a['group'] for a in tail})!=1
+                or not re.match(r'(?:Figure|图)\s*\d',tail[0]['content'])
+                or any(index.ids[a['id']]<index.ids[images[-1]['id']]
+                       or not -.005<=a['bbox'][1]-images[-1]['bbox'][3]<=.08 for a in tail)
+                or max(a['bbox'][3] for a in tail)-min(a['bbox'][1] for a in images)>.74):
+            continue
+        rows.append(dict(page=page-1,images=images,shared_caption_stack=True,
+                         reviewed_panel_stack=True))
+    return rows
+
+
+def detect_image_rows(index, *, reviewed_pages=()):
     pages = defaultdict(list)
     for atom in index.atoms:
         if (atom['kind'] == 'image' and valid_box(atom.get('bbox'))
@@ -123,10 +212,78 @@ def detect_image_rows(index):
     stacked={a['id'] for row in stacks for a in row['images']}
     rows = [r for r in rows if not any(a['id'] in stacked for a in r['images'])]+stacks
     occupied = {a['id'] for row in rows for a in row['images']}
-    return rows + embedded_panel_label_rows(index, occupied)
+    reviewed=reviewed_stacked_panel_rows(index,occupied,pages=reviewed_pages)
+    rows+=reviewed
+    occupied.update(a['id'] for row in reviewed for a in row['images'])
+    return rows + embedded_panel_label_rows(index, occupied, reviewed_pages=reviewed_pages)
 
 
-def recover_horizontal_images(index, registry, directory, edited_atoms=(), image_boxes=None):
+def reviewed_lateral_row_caption(index, images, members, registry=(), changed=(), *, pages=(), exclusions=()):
+    """Separate one source-proven lateral prose caption from a shared raster.
+
+    OCR may bundle a complete caption with one of several overlapping panels.
+    Require reviewed native geometry and the independently bold original label;
+    short axis labels remain in the image. No source atoms are changed.
+    """
+    from book_pipeline.publishing.native_lateral import _live_lateral_caption_label
+    if not images or images[0]['page']+1 not in pages:
+        return None
+    if any(a.get('extraction_method') not in {'native','ocr'}
+           or not valid_box(a.get('bbox')) for a in members):
+        return None
+    known = {a['id'] for a in members}
+    first = min(index.ids[v] for v in known); last = max(index.ids[v] for v in known)
+    if any(a['id'] not in known and a['role'] not in {'header','footer','page_number'}
+           for a in index.atoms[first:last+1]):
+        return None
+    picture = [min(a['bbox'][0] for a in images), min(a['bbox'][1] for a in images),
+               max(a['bbox'][2] for a in images), max(a['bbox'][3] for a in images)]
+    if any(a['id'] not in known and a['page'] == images[0]['page']
+           and a['role'] not in {'header','footer','page_number'} and valid_box(a.get('bbox'))
+           and min(picture[2],a['bbox'][2]) > max(picture[0],a['bbox'][0])
+           and min(picture[3],a['bbox'][3]) > max(picture[1],a['bbox'][1]) for a in index.atoms):
+        return None
+    runs = defaultdict(list)
+    for a in members:
+        if a['kind'] in {'text', 'math'} and a['role'] in CAPTION_ROLES and valid_box(a.get('bbox')):
+            runs[(a['group'], tuple(a['bbox']))].append(a)
+    candidates = []
+    for (_, box), atoms in runs.items():
+        c = list(box); left, right = sorted((picture, c), key=lambda b:b[0])
+        extent = right[2]-left[0]
+        if (not .008 <= right[0]-left[2] <= .12
+                or min(picture[3], c[3])-max(picture[1], c[1]) < .6*min(picture[3]-picture[1], c[3]-c[1])
+                or abs(picture[1]-c[1]) > .05
+                or max(picture[3], c[3])-min(picture[1], c[1]) > .36
+                or min(picture[2]-picture[0], c[2]-c[0]) < .2*extent
+                or any(a.get('recovery_issue') or a.get('source_panel') or a['id'] in changed for a in members)):
+            continue
+        positions = [index.ids[a['id']] for a in atoms]
+        if positions != list(range(min(positions), max(positions)+1)):
+            continue
+        caption = dict(atoms=atoms, page=images[0]['page'], bbox=c)
+        label = _live_lateral_caption_label(index, caption)
+        lo = min(index.prefix[index.ids[a['id']]] for a in members)
+        hi = max(index.prefix[index.ids[a['id']]+1] for a in members)
+        if (not label or any(r['lo'] < hi and lo < r['hi'] and r['kind'] != 'figure' for r in registry)
+                or any(r['lo'] < index.prefix[index.ids[a['id']]+1]
+                       and index.prefix[index.ids[a['id']]] < r['hi']
+                       for r in exclusions for a in members)):
+            continue
+        # All other caption leaves must be small lettering inside the picture
+        # column, not another caption or prose that a rectangular crop could hide.
+        others = [a for a in members if a not in atoms and a['kind'] != 'image']
+        if any(a['kind'] not in {'text','math'} or not valid_box(a.get('bbox'))
+               or len(a['content']) > 48 or not picture[0]-.004 <= a['bbox'][0] < a['bbox'][2] <= picture[2]+.004
+               for a in others):
+            continue
+        candidates.append(dict(members=[a['id'] for a in atoms], bbox=c,
+            widths=[(picture[2]-picture[0])/extent, (c[2]-c[0])/extent],
+            image_left=picture[0] < c[0], source_label=label))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def recover_horizontal_images(index, registry, directory, edited_atoms=(), image_boxes=None, *, reviewed_pages=(), exclusions=()):
     """Use a source crop to preserve spacing, tiny labels and image scale.
 
     Each original atom/target retains an anchor; only its printed representation
@@ -136,7 +293,21 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
         return {}
     import pymupdf
     result = {}
-    for n, row in enumerate(detect_image_rows(index), 1):
+    # A translated caption can alternate short text and math leaves, none of
+    # which is long enough to be prose alone. Their shared source rectangle
+    # still bounds the image padding above it.
+    caption_widths = defaultdict(int)
+    for atom in index.atoms:
+        if (atom['role'] in CAPTION_ROLES and atom['kind'] in {'text', 'math'}
+                and valid_box(atom.get('bbox'))):
+            key = (atom['page'], atom['group'], tuple(atom['bbox']))
+            caption_widths[key] += sum(2 if east_asian_width(c) in {'W', 'F'} else 1
+                                       for c in atom['content'].strip())
+    caption_bounds = defaultdict(list)
+    for (page, _, box), width in caption_widths.items():
+        if width > 16:
+            caption_bounds[page].append(box)
+    for n, row in enumerate(detect_image_rows(index,reviewed_pages=reviewed_pages), 1):
         images = row['images']
         if row.get('shared_caption_stack') or row.get('embedded_panel_labels'):
             owned_atoms = ([a for a in index.atoms if a['group'] == images[0]['group']]
@@ -150,6 +321,25 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
         members = [atom for atom in index.atoms if atom['page'] == row['page']
                    and (atom['id'] in {a['id'] for a in images}
                         or atom['group'] in groups and atom['role'] in CAPTION_ROLES)]
+        lateral = reviewed_lateral_row_caption(index, images, members, registry, edited_atoms,
+            pages=reviewed_pages, exclusions=exclusions)
+        lateral_atoms = [a for a in members if lateral and a['id'] in lateral['members']]
+        members = [a for a in members if a not in lateral_atoms]
+        # OCR can attach the previous figure's complete caption to this row.
+        # Keep separated prose above the images searchable, just like the
+        # trailing caption below. A later float-ownership check decides which
+        # figure owns it; panel letters overlapping the image band stay put.
+        preceding = []
+        if index.source.get('translation'):
+            ceiling = min(a['bbox'][1] for a in images)
+            above = [a for a in members if a['role'] in CAPTION_ROLES
+                     and a['kind'] in {'text', 'math'} and valid_box(a.get('bbox'))
+                     and a['bbox'][3] <= ceiling-.005]
+            prose_width = sum(2 if east_asian_width(c) in {'W', 'F'} else 1
+                              for a in above for c in a['content'].strip())
+            if prose_width > 16:
+                preceding = above
+                members = [a for a in members if a not in preceding]
         # Translation changes the text, not the source PDF pixels. A trailing
         # prose caption must remain typeset instead of being replaced with its
         # original-language raster. Short in-panel labels stay with the images.
@@ -191,6 +381,8 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
         next_prose = min((a['bbox'][1] for a in index.atoms if a['page'] == row['page']
                          and a['kind'] == 'text' and len(a['content']) > 16
                          and valid_box(a.get('bbox')) and a['bbox'][1] >= region[3]), default=1.)
+        next_prose = min(next_prose, min((b[1] for b in caption_bounds[row['page']]
+                                         if b[1] >= region[3]), default=1.))
         if not row.get('embedded_panel_labels') and any(a['role'] in CAPTION_ROLES for a in members):
             # A shared figure number can sit below both subfigure labels, even
             # when all three caption leaves inherit the image-body rectangle.
@@ -201,7 +393,7 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
                             and a['id'] not in known and a['block_type'] not in {'header', 'footer', 'page_number'}
                             and valid_box(a.get('bbox')) and a['bbox'][1] >= region[3]), default=1.)
             lower = max(lower, min(region[3] + .08, boundary - .003))
-        region[3] = min(lower, next_prose - .003) if next_prose > region[3] else region[3]
+        region[3] = max(region[3], min(lower, next_prose - .003)) if next_prose > region[3] else region[3]
         if retained:
             boundary = min(a['bbox'][1] for a in retained)
             if boundary < max(a['bbox'][3] for a in images):
@@ -210,7 +402,8 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
         # Separate short labels (e.g. the digits below the counting rods) can
         # be ordinary text atoms. Include complete contained source groups.
         for atom in index.atoms:
-            if atom['page'] != row['page'] or atom in members or atom in retained or not valid_box(atom.get('bbox')):
+            if (atom['page'] != row['page'] or atom in members or atom in retained
+                    or atom in preceding or atom in lateral_atoms or not valid_box(atom.get('bbox'))):
                 continue
             if row.get('embedded_panel_labels'):
                 continue
@@ -264,6 +457,8 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
                 page.get_pixmap(dpi=240, clip=clip, alpha=False).save(path)
         # Source anchors and object destinations are emitted inside the shared
         # row instead of left behind at the old stacked positions.
+        raster_members = [a['id'] for a in members]
+        members = sorted(members+lateral_atoms, key=lambda a:index.ids[a['id']])
         member_ids = {atom['id'] for atom in members}
         targets = [target['anchor'] for target in registry if target['kind'] == 'figure'
                    and (target.get('source_atom') in member_ids or target.get('start', {}).get('atom') in member_ids)]
@@ -271,7 +466,11 @@ def recover_horizontal_images(index, registry, directory, edited_atoms=(), image
             members=[atom['id'] for atom in members], images=[atom['id'] for atom in images],
             groups=sorted(groups), targets=targets,
             native_caption_members=[a['id'] for a in retained],
+            preceding_caption_members=[a['id'] for a in preceding],
+            **(dict(lateral_caption=lateral, raster_members=raster_members) if lateral else {}),
             crop_method='verified_image_bounds_composite' if composite else 'source_rectangle',
             embedded_panel_labels=row.get('embedded_panel_labels',False),
+            reviewed_corner_panel_label=row.get('reviewed_corner_panel_label',False),
+            reviewed_panel_stack=row.get('reviewed_panel_stack',False),
             shared_caption_stack=row.get('shared_caption_stack',False))
     return result

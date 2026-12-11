@@ -50,6 +50,61 @@ def middle_source(root, contents, image=False):
 
 
 class AutoIngestionTests(unittest.TestCase):
+    def test_prose_rejects_outer_column_note_with_correct_vertical_band(self):
+        for side in ('left', 'right'):
+            with self.subTest(side=side):
+                spans = [dict(id='body', text='The algorithm gradually improves.', bbox=[.2,.7,.8,.8]),
+                         dict(id='note', text='Notebook 2.1',
+                              bbox=[.04,.74,.16,.76] if side=='left' else [.84,.74,.96,.76])]
+                row = dict(type='text', bbox=[.2,.7,.8,.8],
+                           parts=[dict(kind='text', spans=['body','note'])])
+                with self.assertRaisesRegex(ValueError, 'outside its horizontal bounds: note'):
+                    validate_layout(dict(blocks=[row]), spans)
+                row['parts'][0]['spans'] = ['body']
+                note = dict(type='page_footnote', bbox=spans[1]['bbox'],
+                            parts=[dict(kind='text', spans=['note'])])
+                validate_layout(dict(blocks=[row,note]), spans)
+                # A small extraction-box rounding error is not an outer column.
+                spans[1]['bbox'] = [.805,.74,.815,.76]
+                row['parts'][0]['spans'] = ['body','note']
+                validate_layout(dict(blocks=[row]), spans)
+
+    def test_image_consuming_label_center_must_preserve_whole_label(self):
+        for box in ([.19,.3,.23,.4], [.77,.3,.81,.4],
+                    [.3,.19,.4,.23], [.3,.77,.4,.81]):
+            with self.subTest(box=box):
+                span = dict(id='label', text='A', bbox=box)
+                image = dict(type='image', bbox=[.2,.2,.8,.8],
+                             parts=[dict(kind='text', spans=['label'])])
+                with self.assertRaisesRegex(ValueError, 'Image would clip its native label'):
+                    validate_layout(dict(blocks=[image]), [span])
+                image['bbox'] = [min(.2,box[0]),min(.2,box[1]),max(.8,box[2]),max(.8,box[3])]
+                validate_layout(dict(blocks=[image]), [span])
+        image['bbox'] = [.2,.2,.8,.8]
+        validate_layout(dict(blocks=[image]), [dict(id='label', text='A', bbox=[.199,.3,.23,.4])])
+
+    def test_prose_rejects_remote_marginal_even_with_complete_span_coverage(self):
+        spans = [dict(id='body', text='An unfinished sentence', bbox=[.2,.76,.8,.86]),
+                 dict(id='footer', text='Send corrections to the author.', bbox=[.3,.90,.7,.92])]
+        row = dict(type='text', bbox=[.2,.76,.8,.87],
+                   parts=[dict(kind='text', spans=['body','footer'])])
+        with self.assertRaisesRegex(ValueError, 'outside its vertical bounds: footer'):
+            validate_layout(dict(blocks=[row]), spans)
+        row['parts'][0]['spans'] = ['body']
+        footer = dict(type='footer', bbox=spans[1]['bbox'],
+                      parts=[dict(kind='text', spans=['footer'])])
+        validate_layout(dict(blocks=[row, footer]), spans)
+        # Rounding and an ordinary continuation within the same column remain
+        # valid. A high running head is rejected by the same geometry rule.
+        for box, rejected in [([.2,.875,.8,.885],False), ([.2,.1,.8,.12],True)]:
+            spans[1]['bbox'] = box
+            row['parts'][0]['spans'] = ['body','footer']
+            if rejected:
+                with self.assertRaisesRegex(ValueError, 'outside its vertical bounds'):
+                    validate_layout(dict(blocks=[row]), spans)
+            else:
+                validate_layout(dict(blocks=[row]), spans)
+
     def test_span_coverage_rejects_missing_duplicate_and_foreign_ids(self):
         spans=[dict(id='s0'),dict(id='s1')]
         def value(ids):return dict(blocks=[dict(type='text',bbox=[0,0,1,1],parts=[dict(kind='text',spans=ids)])])
@@ -172,6 +227,9 @@ class AutoIngestionTests(unittest.TestCase):
                 ('paragraph_title','Supervised learning'),
                 ('text',[dict(type='text',content='Supervised learning'),dict(type='equation_inline',content='x^2')]),
                 ('equation','y=f[x]')],image=True)
+            source_manifest = read(source/'manifest.json')
+            source_manifest['asset_hashes'] = {'figure.png':digest(source/'figure.png')}
+            save(source/'manifest.json',source_manifest)
             before=digest(source/'middle_json.json')
             def answer(payload):
                 return dict(items=[dict(id=row['id'],text='⟪TERM:Supervised learning⟫'+''.join(__import__('re').findall(r'⟪KEEP_\d+⟫',row['text']))) for row in payload['items']],
@@ -182,6 +240,9 @@ class AutoIngestionTests(unittest.TestCase):
             self.assertEqual([a['content'] for a in index.atoms if a['kind'] in {'math','display_math'}],['x^2','y=f[x]'])
             img=next(a for a in index.atoms if a['kind']=='image')
             self.assertEqual(digest(img['asset']),digest(source/'figure.png'))
+            self.assertEqual(read(out/'manifest.json')['asset_hashes'],
+                {str(Path(img['asset']).relative_to(out)):digest(source/'figure.png')})
+            self.assertEqual(read(source/'manifest.json')['asset_hashes'],source_manifest['asset_hashes'])
             self.assertTrue(index.source.get('translation'))
             entries=translate_catalog([dict(id='e1',title='2 Supervised learning')],index.source,Client())
             self.assertEqual(entries[0]['title'],'监督学习（Supervised learning）')
@@ -195,6 +256,20 @@ class AutoIngestionTests(unittest.TestCase):
         result=translator.translate([dict(id='a',text='supervised learning',annotate=False),
                                      dict(id='b',text='supervised learning')])
         self.assertEqual(result,{'a':'监督学习','b':'监督学习（supervised learning）'})
+
+    def test_full_translation_cache_binds_glossary_and_generation_settings(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            pdf, source = middle_source(root, [('text','Supervised learning')])
+            config = load_config()
+            client = Client(dict(items=[dict(id='t0',text='监督学习')],terms={}))
+            output = translate_source(pdf, source, root/'translated', config, client=client)
+            for change in [dict(thinking='disabled'), dict(max_tokens=config['max_tokens']+1),
+                           dict(translation_service=dict(provider='deepseek',
+                                glossary={'supervised learning':'监督学习'}))]:
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError,'缓存'):
+                    translate_source(pdf, source, output, {**config,**change}, client=Client())
+            self.assertEqual(len(client.calls),1)
 
     def test_wrapped_terms_short_connectors_and_unchanged_acronyms(self):
         translator=Translator(Client(dict(items=[dict(id='a',text='⟪TERM:training set⟫与⟪TERM:ReLU⟫'),

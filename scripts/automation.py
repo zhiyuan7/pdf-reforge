@@ -71,12 +71,12 @@ def snapshot(day, directory, preview=False):
     try:
         result['tests'] = run(['docker','run','--rm','-v',str(ROOT/'tests')+':/app/tests:ro',
                                '-v',str(ROOT/'book_pipeline')+':/app/book_pipeline:ro',
-                               'pdf-reforge:local','timeout','--kill-after=30s','1800s',
-                               'python','-m','unittest','discover','-s','tests','-q'], timeout=1860)
+                               'pdf-reforge:local','timeout','--kill-after=30s','5400s',
+                               'python','-m','unittest','discover','-s','tests','-q'], timeout=5460)
     except subprocess.TimeoutExpired:
-        # Recent CPU suites exceeded 15 minutes. A real timeout must still
+        # The growing CPU/TeX suite exceeds 30 minutes. A real timeout must still
         # produce a durable failure context for the daily report.
-        result['tests'] = dict(exit_code=124, stdout='', stderr='Regression test container did not return within 1860 seconds')
+        result['tests'] = dict(exit_code=124, stdout='', stderr='Regression test container did not return within 5460 seconds')
     if preview:
         save(directory/'context.json', result)
         return result

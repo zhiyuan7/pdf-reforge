@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from book_pipeline.config import load_config
 from book_pipeline.ingestion.source import SourceIndex
@@ -24,6 +25,29 @@ DECISIONS = dict(corrections=[], joins=[], exclusions=[], bold_spans=[])
 
 
 class DisplayLayoutTests(unittest.TestCase):
+    def test_joined_formula_introduction_remains_one_printed_paragraph(self):
+        import pymupdf
+        from book_pipeline.config import executable
+        from book_pipeline.publishing.compiler import compile_project
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            index=display_index([('text','这些量满足'), ('text','以下关系：'),
+                                 ('display_math','x=y')])
+            join=dict(method='native_fragmented_prose_continuation',left='a0',right='a1',page=0)
+            with patch('book_pipeline.publishing.native_prose.fragmented_native_prose',return_value=[join]):
+                audit=write_project(index,DECISIONS,[],[],dict(title='续句',author=''),
+                                    load_config(),root,sample_mode=True)
+            result=compile_project(root,{t:executable(t) for t in ('xelatex','latexmk')})
+            self.assertTrue(result['success'],result['log_tail'])
+            self.assertTrue(audit['coverage_complete'])
+            self.assertTrue(any(r['method']=='joined_formula_introduction_without_paragraph_break'
+                                for r in audit['source_order_layout']))
+            with pymupdf.open(root/'main.pdf') as pdf:
+                page=next(p for p in pdf if p.search_for('这些量满足'))
+                left=page.search_for('这些量满足')[0];right=page.search_for('以下关系：')[0]
+                self.assertAlmostEqual(left.y0,right.y0,delta=.1)
+                self.assertGreater(right.x0,left.x0)
+
     def test_short_colon_introduction_requires_source_adjacency(self):
         for following in [('text','Proposition 4.2. A result.'), ('display_math','x=y')]:
             index=display_index([('text','The following result is useful:'),following])
@@ -40,6 +64,32 @@ class DisplayLayoutTests(unittest.TestCase):
                 if defect=='boundary':barriers=[altered.prefix[1]]
                 if defect=='excluded':skipped=[(altered.prefix[1],altered.prefix[2],'excluded')]
                 self.assertEqual(colon_introductions(altered,barriers,skipped),[],defect)
+
+    def test_restoring_inline_symbols_preserves_colon_paragraph_pagination(self):
+        from copy import deepcopy
+        text = 'The following result uses three values '+('of the coefficient '*3)
+        index=display_index([('text',text),('math',r'\lambda'),
+                             ('text',', then '),('math',r'\lambda'),
+                             ('text',', then '),('math',r'\boldsymbol{\phi}'),
+                             ('text',':'),('display_math','x=y')])
+        for a in index.atoms[:-1]:
+            a.update(group='intro',role='text',block_type='text',bbox=[.1,.1,.9,.2])
+        index.atoms[-1]['bbox']=[.1,.21,.9,.24]
+        index=SourceIndex(index.source)
+        before=deepcopy(index.source)
+        self.assertGreater(len(index.text(0,index.prefix[-2])),120)
+        row,=colon_introductions(index)
+        self.assertEqual((row['group'],row['baselines']),('intro',4))
+        self.assertEqual(index.source,before)
+        for defect in ['long','complex_math','page','barrier','edited']:
+            altered=deepcopy(index.source);barriers=[];skipped=[]
+            if defect=='long':altered['atoms'][0]['content']+=' lengthy narrative '*10
+            if defect=='complex_math':altered['atoms'][1]['content']=r'\unknown{'+('x+'*80)+'y}'
+            if defect=='page':altered['atoms'][-1]['page']=1
+            candidate=SourceIndex(altered)
+            if defect=='barrier':barriers=[candidate.prefix[1]]
+            if defect=='edited':skipped=[(candidate.prefix[1],candidate.prefix[2],'edit')]
+            self.assertEqual(colon_introductions(candidate,barriers,skipped),[],defect)
 
     def test_body_leading_is_applied_once_in_the_compiled_book(self):
         import pymupdf
@@ -212,6 +262,19 @@ class DisplayLayoutTests(unittest.TestCase):
         self.assertGreater(tex.index(r'\hypertarget{source-a1}'),tex.index(r'\BookFormulaImage['))
         self.assertEqual(set(renderer.source_anchors),{'a0','a1'})
         self.assertEqual(sum(r['end']-r['start'] for r in renderer.ledger),index.prefix[-1])
+
+    def test_gather_numeric_tags_remain_amsmath_tags_outside_horizontal_cells(self):
+        index = display_index([('text', 'These two identities hold:'),
+                               ('display_math', r'x=y\tag{3.1}'),
+                               ('display_math', r'y=z\tag{3.2}')])
+        with tempfile.TemporaryDirectory() as name:
+            renderer = Renderer(index, DECISIONS, [], [], Path(name))
+            tex = ''.join(renderer.render())
+        self.assertIn(r'\begin{gather*}', tex)
+        self.assertIn(r'\tag{3.1}', tex)
+        self.assertIn(r'\tag{3.2}', tex)
+        self.assertNotIn(r'\hfill\mbox{(3.', tex)
+        self.assertEqual(set(renderer.source_anchors), {'a0','a1','a2'})
 
     def test_adjacent_derivation_rows_keep_math_numbers_destinations_and_coverage(self):
         index = display_index([('text', 'Given the hypothesis:'),

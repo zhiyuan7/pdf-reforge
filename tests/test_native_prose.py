@@ -10,9 +10,50 @@ from book_pipeline.ingestion.source import SourceIndex
 from book_pipeline.publishing.compiler import compile_project
 from book_pipeline.publishing.latex import write_project
 from book_pipeline.publishing.native_prose import fragmented_native_prose
+from book_pipeline.publishing.side_notes import explicit_side_note_rows
 
 
 class NativeProseTests(unittest.TestCase):
+    def padded_column(self, root, *, padding=5.3, indent=0, first_indent=0):
+        path=root/'padded.pdf'
+        full='A long native line describes the model and all its neighbors'
+        edge=100+pymupdf.get_text_length(full,fontsize=10)
+        with pymupdf.open() as pdf:
+            page=pdf.new_page(width=500,height=700)
+            page.insert_text((100+first_indent,100),full,fontsize=10)
+            page.insert_text((100,112),full,fontsize=10)
+            page.insert_text((100+indent,124),'normalized as:',fontsize=10)
+            page.insert_text((30,114),'Exercise 2.3',fontsize=7,color=(.2,.4,.6))
+            pdf.save(path)
+        def atom(key,text,box):
+            return dict(id=key,group=key,page=0,kind='text',role='text',block_type='text',
+                        content=text,length=len(text),extraction_method='native',bbox=box)
+        atoms=[atom('body',full+' '+full,[(100-padding)/500,89/700,(edge+4)/500,115/700]),
+               atom('note','Exercise 2.3',[30/500,106/700,70/500,117/700]),
+               atom('tail','normalized as:',[(100-padding)/500,113.5/700,.38,127/700])]
+        return SourceIndex(dict(source_pdf=str(path),atoms=atoms))
+
+    def test_reviewed_padded_multiline_column_keeps_short_tail_with_owned_note(self):
+        with tempfile.TemporaryDirectory() as name:
+            index=self.padded_column(Path(name));before=deepcopy(index.source)
+            self.assertEqual(fragmented_native_prose(index),[])
+            rows=fragmented_native_prose(index,reviewed_pages=[1])
+            self.assertEqual([(r['left'],r['right']) for r in rows],[('body','tail')])
+            sides=explicit_side_note_rows(index,reviewed_prose_pages=[1])
+            self.assertEqual(len(sides),1)
+            self.assertEqual(len(sides[0]['main_ranges']),2)
+            self.assertEqual(index.source,before)
+
+    def test_live_column_never_hides_indents_large_padding_or_edit_boundaries(self):
+        for options in [dict(padding=11),dict(indent=12),dict(first_indent=12)]:
+            with self.subTest(options=options),tempfile.TemporaryDirectory() as name:
+                index=self.padded_column(Path(name),**options)
+                self.assertEqual(fragmented_native_prose(index,reviewed_pages=[1]),[])
+        with tempfile.TemporaryDirectory() as name:
+            index=self.padded_column(Path(name))
+            self.assertEqual(fragmented_native_prose(index,changed=['tail'],reviewed_pages=[1]),[])
+            self.assertEqual(fragmented_native_prose(index,margin_notes={},reviewed_pages=[1]),[])
+
     def physical_lines(self, root, *, indent=0, leading=12, stop=False,
                        continuation='and finishes.', short=False, size=10):
         path=root/'lines.pdf'
@@ -64,6 +105,43 @@ class NativeProseTests(unittest.TestCase):
                 if defect=='panel':index.atoms[1]['source_panel']={'id':'panel'}
                 self.assertEqual(fragmented_native_prose(index,registry,excluded,changed),[])
 
+    def test_reviewed_sentence_boundary_still_needs_full_column_and_normal_leading(self):
+        for options in (dict(),dict(indent=15),dict(leading=24),dict(short=True),
+                        dict(continuation='2. A distinct list item.')):
+            with self.subTest(options=options),tempfile.TemporaryDirectory() as name:
+                opts=dict(stop=True,continuation='The next sentence continues the paragraph.')
+                opts.update(options)
+                index=self.physical_lines(Path(name),**opts)
+                before=deepcopy(index.source)
+                self.assertEqual(fragmented_native_prose(index),[])
+                rows=fragmented_native_prose(index,reviewed_pages=[1])
+                self.assertEqual(len(rows),int(not options))
+                self.assertEqual(index.source,before)
+                index.atoms[1]['extraction_method']='ocr'
+                self.assertEqual(fragmented_native_prose(index,reviewed_pages=[1]),[])
+
+    def test_reviewed_sentence_wrap_can_resolve_a_note_between_two_source_blocks(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);index=self.physical_lines(root,stop=True,
+                continuation='The next sentence completes this explanation.')
+            source=root/'with-note.pdf';edge=index.atoms[0]['bbox'][2]*500+16
+            with pymupdf.open(index.source['source_pdf']) as pdf:
+                for y,text in [(103,'Appendix A'),(111,'Details')]:
+                    pdf[0].insert_text((edge,y),text,fontsize=7,color=(.2,.4,.6))
+                pdf.save(source)
+            note=dict(id='note',group='note',page=0,kind='text',role='text',block_type='text',
+                content='Appendix A Details',length=18,extraction_method='native',
+                bbox=[edge/500,95/700,(edge+38)/500,114/700])
+            index=SourceIndex(dict(index.source,source_pdf=str(source),
+                atoms=[index.atoms[0],note,*index.atoms[1:]]))
+            self.assertEqual(explicit_side_note_rows(index),[])
+            rows=explicit_side_note_rows(index,reviewed_prose_pages=[1])
+            self.assertEqual(len(rows),1)
+            row=rows[0]
+            self.assertEqual([a['id'] for bounds in row['main_ranges']
+                for a,_,_ in index.fragments(*bounds)],['0','1'])
+            self.assertEqual([a['id'] for a,_,_ in index.fragments(*row['note_ranges'][0])],['note'])
+
     def test_final_short_line_can_finish_a_filled_source_column(self):
         with tempfile.TemporaryDirectory() as name:
             index = self.physical_lines(Path(name))
@@ -72,6 +150,26 @@ class NativeProseTests(unittest.TestCase):
             rows = fragmented_native_prose(index)
             self.assertEqual([(r['left'],r['right']) for r in rows],[('0','1')])
             self.assertEqual(rows[0]['boundary'],'native_full_column_wrap')
+
+    def test_reviewed_function_prefix_deletion_keeps_renderer_paragraph_join(self):
+        from book_pipeline.config import fingerprint
+        from book_pipeline.publishing.text_corrections import validate_corrections
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);index=self.physical_lines(root,continuation='and finishes f[x].')
+            tail=deepcopy(index.atoms[1]);tail.update(content='and finishes f',length=14)
+            math=dict(tail,id='math',kind='math',content=r'\mathbf{f}[x]',length=13)
+            end=dict(tail,id='period',content='.',length=1)
+            index=SourceIndex(dict(index.source,atoms=[index.atoms[0],tail,math,end,index.atoms[2]]))
+            row=dict(atom='1',start_offset=13,end_offset=14,expected='f',replacement='')
+            edits=validate_corrections(index,dict(source_sha256=fingerprint(index.source),items=[row]))
+            audit=write_project(index,dict(corrections=edits,joins=[],exclusions=[],bold_spans=[]),
+                [],[],dict(title='Reviewed function',author=''),load_config(),root/'project',sample_mode=True)
+            self.assertTrue(audit['coverage_complete'])
+            self.assertTrue(any(r.get('method')=='native_fragmented_prose_continuation'
+                and (r['left'],r['right'])==('0','1') for r in audit['source_order_layout']))
+            tex='\n'.join(p.read_text() for p in (root/'project/chapters').glob('*.tex'))
+            self.assertNotIn('and finishes f',tex)
+            self.assertIn(r'\mathbf{f}[x]',tex)
 
     def test_list_label_stops_an_already_seeded_fragment_chain(self):
         with tempfile.TemporaryDirectory() as name:

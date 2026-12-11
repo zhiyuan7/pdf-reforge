@@ -1,6 +1,13 @@
 \NeedsTeXFormat{LaTeX2e}
 \ProvidesPackage{book-style}[2026/10/02 Source-preserving LADR style]
-\RequirePackage{needspace,longtable,adjustbox,mathtools,arydshln,placeins}
+\RequirePackage{needspace,longtable,adjustbox,mathtools,arydshln,placeins,colortbl,pifont,multicol,float}
+\newenvironment{BookIndex}{\par\begingroup\setlength{\columnsep}{7mm}%
+ \setlength{\multicolsep}{4pt}\begin{multicols}{2}\raggedcolumns
+ \fontsize{9}{12}\selectfont\linespread{1}\selectfont\setlength{\parskip}{0pt}%
+ \raggedright\interlinepenalty=10000}{\par\end{multicols}\endgroup}
+\newcommand{\BookIndexEntry}[3]{\par\ifnum#3=1\Needspace{2\baselineskip}\fi
+ \begingroup\leftskip=#1em\hangindent=1em\hangafter=1\noindent #2\par\endgroup
+ \ifnum#3=1\nopagebreak[4]\fi}
 \RequirePackage{zref-abspage}
 \definecolor{structurecolor}{HTML}{3C71B7}
 \definecolor{main}{HTML}{00A652}
@@ -46,6 +53,34 @@
 % TeX uses a separate widow penalty for the final prose line before a display.
 \displaywidowpenalty=10000
 \newsavebox{\BookMathBox}
+% Keep compact inline relations on one line; long mathematics retains TeX's
+% normal operator breaks. Assignments stay inside the surrounding math group.
+\newsavebox{\BookInlineMeasure}
+% A long indivisible inline expression can leave a short preceding line.
+% Let the unused width stay at its right edge instead of stretching CJK glyph
+% spacing across the line. Apply this outside the math group and restore the
+% caller's alignment only after TeX has broken the complete paragraph.
+\newskip\BookProseRightSkip
+\newif\ifBookMathProseSpacing
+\newcommand{\BookRelaxMathProse}{%
+ \ifBookMathProseSpacing\else
+  \BookProseRightSkip=\rightskip
+  \BookMathProseSpacingtrue
+  \rightskip=0pt plus 1fil\relax
+ \fi}
+\AddToHook{para/after}{%
+ \ifBookMathProseSpacing
+  \rightskip=\BookProseRightSkip
+  \BookMathProseSpacingfalse
+ \fi}
+\newcommand{\BookInlineMathSetup}[1]{%
+ \sbox{\BookInlineMeasure}{$#1$}%
+ \ifdim\wd\BookInlineMeasure>4em
+  \aftergroup\BookRelaxMathProse
+ \fi
+ \ifdim\wd\BookInlineMeasure<.7\linewidth
+  \binoppenalty=10000 \relpenalty=10000
+  \thinmuskip=3mu \medmuskip=4mu \thickmuskip=5mu\relax\fi}
 \newdimen\BookMathWidth
 \NewDocumentCommand{\BookMath}{O{0pt} m}{%
  \begingroup\BookMathWidth=\dimexpr\linewidth-#1\relax
@@ -63,6 +98,10 @@
 \providecommand{\BookFooter}{}
 \newcommand{\BookAnchor}[1]{\hypertarget{#1}{}\def\@currentHref{#1}}
 \newcommand{\BookLink}[2]{\hyperlink{#1}{#2}}
+% Source destinations inherit their label's existing ink and font. They do
+% not turn an ordinary note or bibliography URL into a differently styled row.
+\DeclareRobustCommand{\BookExternalLink}[2]{\begingroup\hypersetup{hidelinks}\href{#1}{#2}\endgroup}
+\pdfstringdefDisableCommands{\def\BookExternalLink#1#2{#2}}
 \fancyhf{}
 % Running titles have one bounded line independent of title length. Source
 % headings and body text remain complete at their ordinary reading size.
@@ -151,6 +190,18 @@
 \newenvironment{BookSubheading}[1]{\par\Needspace{4\baselineskip}\vspace{7pt}\begingroup
  \color{structurecolor}\BookSubheadingLatinFont\heiti\bfseries\boldmath\fontsize{#1pt}{\dimexpr #1pt*14/10\relax}\selectfont\noindent}{\par\endgroup\vspace{4pt}}
 \newenvironment{BookBodySample}[1]{\par\normalfont}{\par}
+% Capture literal input/output rows once. Short pairs move together; long
+% examples retain ordinary page breaks without duplicating destinations.
+\newbox\BookLiteralPairBox
+\newdimen\BookLiteralPairHeight
+\NewDocumentEnvironment{BookLiteralPair}{+b}{\par\addvspace{.5\baselineskip}\begingroup
+ \setbox\BookLiteralPairBox=\vbox{\hsize=\linewidth #1\par}%
+ \BookLiteralPairHeight=\dimexpr\ht\BookLiteralPairBox+\dp\BookLiteralPairBox\relax
+ \ifdim\BookLiteralPairHeight<.75\textheight
+  \ifinner\else\Needspace{\BookLiteralPairHeight}\fi
+  \box\BookLiteralPairBox
+ \else\unvbox\BookLiteralPairBox\fi
+ \endgroup\par\addvspace{.5\baselineskip}}{}
 \newtcolorbox{BookExample}[2][]{enhanced,breakable,colback=BookExampleInk!2,colframe=BookExampleInk!55,
   boxrule=0.45pt,arc=4pt,outer arc=4pt,left=8pt,right=8pt,top=6pt,bottom=6pt,
   title={#2},coltitle=BookExampleInk,colbacktitle=BookExampleInk!6,fonttitle=\sffamily\heiti\bfseries,titlerule=0pt,
@@ -187,7 +238,7 @@
 \newdimen\BookSideWidth
 \newdimen\BookSideHeight
 \newcommand{\BookSideGap}{10pt}
-\NewDocumentEnvironment{BookSideBySide}{O{} m m m O{}}{\par\addvspace{\BookSideGap}\begingroup
+\NewDocumentEnvironment{BookSideBySide}{+O{} m m m +O{}}{\par\addvspace{\BookSideGap}\begingroup
   \def\BookSideHeading{#1}%
   \def\BookSideFollowing{#5}%
   \edef\BookSideIndent{\the\parindent}\BookSideWidth=\linewidth
@@ -303,6 +354,24 @@
   % A top-aligned minipage has a large depth. Restore its last line's actual
   % depth so TeX uses normal leading before the following prose paragraph.
   \prevdepth=\BookDisplayUnitDepth\endgroup}
+% A heading captured before a page break must apply its page style and marks
+% on the page where the measured box is finally placed, not its capture page.
+\newbox\BookHeadingFigureBox
+\newdimen\BookHeadingFigureHeight
+\NewDocumentEnvironment{BookHeadingFigureUnit}{+b}{\par\begingroup
+ \gdef\BookHeadingFigureStyle{}\gdef\BookHeadingFigureLeft{}\gdef\BookHeadingFigureRight{}%
+ \setbox\BookHeadingFigureBox=\vbox{\hsize=\linewidth
+  \def\thispagestyle##1{\gdef\BookHeadingFigureStyle{##1}}%
+  \def\markboth##1##2{\protected@xdef\BookHeadingFigureLeft{##1}%
+   \protected@xdef\BookHeadingFigureRight{##2}}%
+  \begin{BookDisplayUnit}#1\end{BookDisplayUnit}}%
+ \BookHeadingFigureHeight=\dimexpr\ht\BookHeadingFigureBox+\dp\BookHeadingFigureBox\relax
+ \ifinner\else\Needspace{\BookHeadingFigureHeight}\fi
+ \ifx\BookHeadingFigureStyle\@empty\else
+  \expandafter\thispagestyle\expandafter{\BookHeadingFigureStyle}\fi
+ \ifx\BookHeadingFigureLeft\@empty\else
+  \markboth{\BookHeadingFigureLeft}{\BookHeadingFigureRight}\fi
+ \unvbox\BookHeadingFigureBox\endgroup}{}
 \newenvironment{BookProof}[1]{\par\noindent\textbf{\color{second}#1}\quad}{\par}
 \newenvironment{BookSolution}[1]{\par\noindent\textbf{#1}\quad}{\par}
 \newenvironment{BookExercise}[1]{\par\noindent\textbf{#1}\quad}{\par}

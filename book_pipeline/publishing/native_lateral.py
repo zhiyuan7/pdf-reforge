@@ -26,20 +26,94 @@ def native_groups(index, allow_ocr=False, split_pages=False):
     return result
 
 
-def side_caption_rows(index,registry=(),exclusions=(),changed=(),image_boxes=None):
-    groups=native_groups(index)
+def _live_lateral_caption_label(index, caption):
+    """Prove a translated caption using its original, independently bold label."""
+    from pathlib import Path
+    source = index.source.get('source_pdf')
+    label = re.compile(r'^\s*(?:Figure|Fig\.?|图)\s*'
+                       r'((?:[A-Z][.\-])?\d+(?:[.\-]\d+)*)(?![\d.])', re.I)
+    translated = label.match(''.join(a['content'] for a in caption['atoms']))
+    if not translated or not source or not Path(source).is_file():
+        return None
+    import pymupdf
+    with pymupdf.open(source) as pdf:
+        if not 0 <= caption['page'] < len(pdf):
+            return None
+        page = pdf[caption['page']]
+        clip = pymupdf.Rect(*(v*(page.rect.width if n%2==0 else page.rect.height)
+                             for n,v in enumerate(caption['bbox'])))+(-.6,-.6,.6,.6)
+        spans = [s for b in page.get_text('dict', clip=clip)['blocks']
+                 for line in b.get('lines', []) for s in line['spans']]
+        if not spans:
+            return None
+        y = min(s['origin'][1] for s in spans)
+        spans = sorted((s for s in spans if abs(s['origin'][1]-y) <= .3*s['size']),
+                       key=lambda s:s['bbox'][0])
+        original = label.match(''.join(s['text'] for s in spans))
+        if not original or original[1] != translated[1]:
+            return None
+        offset = 0
+        for s in spans:
+            if offset < original.end() and s['text'][:original.end()-offset].strip():
+                if not s['flags'] & 16:
+                    return None
+            offset += len(s['text'])
+        return original[0].strip()
+
+
+def side_caption_rows(index,registry=(),exclusions=(),changed=(),image_boxes=None, *, pages=()):
+    groups=[g for g in native_groups(index, allow_ocr=bool(pages))
+            if all(a.get('extraction_method') == 'native' or a['page']+1 in pages
+                   for a in g['atoms'])]
+    # OCR may serialize a lateral caption, plot and axis label as one group.
+    # Split only the layout view; preserve source atoms, IDs and offsets.
+    bundled=[]
+    for group in groups:
+        atoms=group['atoms']
+        pictures=[a for a in atoms if a['kind']=='image']
+        if group['page']+1 not in pages or len(pictures)!=1 or len(atoms)<2:
+            continue
+        image=pictures[0];b=image['bbox'];pos=atoms.index(image)
+        notes=[];stop=pos+1
+        while stop<len(atoms) and atoms[stop]['role'] in {'image_footnote','chart_footnote'}:
+            notes.append(atoms[stop]);stop+=1
+        caption=atoms[:pos]+atoms[stop:]
+        if (not caption or pos and stop<len(atoms)
+                or any(a.get('recovery_issue') or a['id'] in changed for a in atoms)
+                or any(a['kind'] not in {'text','math'} or a['role'] not in
+                       {'image_caption','chart_caption'} for a in caption)
+                or any(a['kind']!='text' or not 1<=len(a['content'].strip())<=60
+                       or re.search(r'[。！？；.!?;]',a['content'])
+                       or not b[0]<=a['bbox'][0]<a['bbox'][2]<=b[2]
+                       or not -.003<=a['bbox'][1]-b[3]<=.025
+                       or not 0<a['bbox'][3]-a['bbox'][1]<=.03 for a in notes)
+                or len(notes)>1):
+            continue
+        def cell(owned):
+            boxes=[a['bbox'] for a in owned]
+            positions=[index.ids[a['id']] for a in owned]
+            return dict(group=group['group'],page=group['page'],atoms=owned,
+                lo=index.prefix[min(positions)],hi=index.prefix[max(positions)+1],
+                bbox=[min(c[0] for c in boxes),min(c[1] for c in boxes),
+                      max(c[2] for c in boxes),max(c[3] for c in boxes)])
+        picture=cell([image,*notes]);picture['atoms']=[image];picture['bbox']=b
+        picture['owned_atoms']=[image,*notes];picture['bundled']=True
+        if notes:picture['image_note_range']=[index.prefix[index.ids[notes[0]['id']]],picture['hi']]
+        bundled.append((picture,cell(caption)))
     images=[g for g in groups if len(g['atoms'])==1 and g['atoms'][0]['kind']=='image'
-            and not g['atoms'][0].get('recovery_issue')]
+            and not g['atoms'][0].get('recovery_issue')]+[p for p,c in bundled]
     for image in images:
         box=(image_boxes or {}).get(image['atoms'][0]['id'])
         if valid_box(box):image['bbox']=box
     captions=[g for g in groups if all(a['kind'] in {'text','math'}
-              and a['role'] in {'image_caption','chart_caption'} for a in g['atoms'])]
+              and (a['role'] in {'image_caption','chart_caption'} or
+                   g['page']+1 in pages and a['role'] in {'text','paragraph'})
+              and not a.get('recovery_issue') for a in g['atoms'])]+[c for p,c in bundled]
     pairs=[]
     for image in images:
         for caption in captions:
             lo,hi=min(image['lo'],caption['lo']),max(image['hi'],caption['hi'])
-            atoms=image['atoms']+caption['atoms'];b,c=image['bbox'],caption['bbox']
+            atoms=image.get('owned_atoms',image['atoms'])+caption['atoms'];b,c=image['bbox'],caption['bbox']
             left,right=sorted((b,c),key=lambda b:b[0]);extent=right[2]-left[0]
             overlap=min(b[3],c[3])-max(b[1],c[1])
             if (image['page']!=caption['page']
@@ -53,11 +127,20 @@ def side_caption_rows(index,registry=(),exclusions=(),changed=(),image_boxes=Non
                     or any(r['lo']<hi and lo<r['hi'] for r in exclusions)
                     or any(r['lo']<hi and lo<r['hi'] and r['kind']!='figure' for r in registry)):
                 continue
+            recovered = image.get('bundled') or any(a['role'] not in {'image_caption','chart_caption'}
+                            or a.get('extraction_method') != 'native' for a in atoms
+                            if a['kind'] != 'image') or image['atoms'][0].get('extraction_method') != 'native'
+            source_label = _live_lateral_caption_label(index, caption) if recovered else None
+            if recovered and (caption['page']+1 not in pages or not source_label):
+                continue
             pairs.append(dict(method='native_lateral_caption',lo=lo,hi=hi,
                 image=image['atoms'][0]['id'],caption_range=[caption['lo'],caption['hi']],
                 widths=[(b[2]-b[0])/extent,(c[2]-c[0])/extent],image_left=b[0]<c[0],
                 image_bbox=b,caption_bbox=c,page=image['page']+1,
-                targets=[r['anchor'] for r in registry if lo<=r['lo']<r['hi']<=hi]))
+                targets=[r['anchor'] for r in registry if lo<=r['lo']<r['hi']<=hi],
+                **(dict(image_note_range=image['image_note_range']) if image.get('image_note_range') else {}),
+                **(dict(source_label=source_label,caption_recovery='reviewed_live_bold_lateral_label',
+                        caption_atoms=[a['id'] for a in caption['atoms']]) if recovered else {})))
     # Neither reading order nor a nearest-distance guess can choose among
     # several possible owners. Retain the ordinary flow for ambiguous pairs.
     return [p for p in pairs if sum(q['image']==p['image'] for q in pairs)==1

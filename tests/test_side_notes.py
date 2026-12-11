@@ -16,6 +16,20 @@ from book_pipeline.publishing.side_notes import side_note_rows, explicit_side_no
 
 
 class SideNoteTests(unittest.TestCase):
+    def test_exact_minimum_body_height_keeps_aside_despite_float_roundoff(self):
+        for bottom, expected in [(.415, 1), (.414, 0)]:
+            index = self.explicit_source()
+            body = index.atoms[index.ids['body']]
+            note = index.atoms[index.ids['aside']]
+            body['bbox'] = [.1, .4, .65, bottom]
+            note['bbox'] = [.7, .4, .8, .414]
+            before = deepcopy(index.source)
+            rows = explicit_side_note_rows(index)
+            self.assertEqual(len(rows), expected)
+            if rows:
+                self.assertEqual(rows[0]['main_bbox'], body['bbox'])
+            self.assertEqual(index.source, before)
+
     def test_full_alignment_precedes_small_overlap_with_previous_paragraph(self):
         index = self.explicit_source()
         index.atoms[0]['bbox'] = [.1,.27,.65,.287]

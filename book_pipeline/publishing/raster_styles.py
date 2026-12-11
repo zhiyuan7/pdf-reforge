@@ -30,7 +30,7 @@ occurrence是该quote在该text中从左到右的非重叠出现序号，从0开
 提交前逐项看图核对，避免漏掉整段斜体侧注或把紧邻普通正文误标斜体。'''
 
 
-def style_ranges(answer, items):
+def style_ranges(answer, items, *, allow_cjk_families=False):
     """Validate exact code-point ownership before any typography is applied."""
     if not isinstance(answer, dict) or not isinstance(answer.get('runs'), list):
         raise ValueError('Styles require a runs list')
@@ -53,9 +53,15 @@ def style_ranges(answer, items):
         if occurrence >= len(matches):
             raise ValueError('Style quote occurrence is absent from the unchanged text')
         match = matches[occurrence]; a, z = match.span()
+        family = run.get('cjk_family')
+        if family is not None and (not allow_cjk_families
+                or family not in {'sans', 'calligraphic'} or run['italic']
+                or (family == 'sans' and not run['bold'])
+                or not re.fullmatch(r'[\u3400-\u9fff]+', quote)):
+            raise ValueError('CJK font families require an exact reviewed Chinese range')
         # Ordinary annotations have no effect. Validate their quotes too, but
         # never reject a useful page solely because the model listed normals.
-        if not (run['italic'] or run['bold']): continue
+        if not (run['italic'] or run['bold'] or family): continue
         if atom in uncertain:
             raise ValueError('An uncertain text atom cannot receive a font style')
         a += len(quote)-len(quote.lstrip()); z -= len(quote)-len(quote.rstrip())
@@ -63,10 +69,12 @@ def style_ranges(answer, items):
         if run['italic'] and re.search(r'[\u3400-\u9fff]', quote):
             raise ValueError('CJK calligraphic text is not a Latin italic style')
         if any(a == r['start'] and z == r['end'] and run['italic'] == r['italic'] and run['bold'] == r['bold']
+               and family == r.get('cjk_family')
                for r in ranges.get(atom, [])):
             raise ValueError('Duplicate style range')
         ranges.setdefault(atom, []).append(dict(method=METHOD, start=a, end=z,
             italic=run['italic'], bold=run['bold'], quote=quote))
+        if family:ranges[atom][-1]['cjk_family'] = family
     # Overlay nested emphasis deterministically, then return disjoint ranges
     # for the renderer. This never changes text, ink or mathematical content.
     result = {}
@@ -77,10 +85,15 @@ def style_ranges(answer, items):
             active = [r for r in runs if r['start'] <= a and z <= r['end']]
             if not active: continue
             italic, bold = any(r['italic'] for r in active), any(r['bold'] for r in active)
-            if merged and merged[-1]['end'] == a and (merged[-1]['italic'], merged[-1]['bold']) == (italic, bold):
+            families = {r['cjk_family'] for r in active if r.get('cjk_family')}
+            if len(families) > 1 or (families and italic):
+                raise ValueError('Conflicting reviewed CJK font families')
+            family = next(iter(families), None)
+            if merged and merged[-1]['end'] == a and (merged[-1]['italic'], merged[-1]['bold'], merged[-1].get('cjk_family')) == (italic, bold, family):
                 merged[-1].update(end=z, quote=by_id[atom]['text'][merged[-1]['start']:z])
             else:
                 merged.append(dict(method=METHOD,start=a,end=z,italic=italic,bold=bold,quote=by_id[atom]['text'][a:z]))
+                if family:merged[-1]['cjk_family'] = family
         result[atom] = merged
     return result
 

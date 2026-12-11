@@ -121,6 +121,27 @@ def colon_introductions(index, barriers=(), skipped=()):
     pages, columns, captions, panels, edits or semantic boundaries.
     """
     result=[]
+    from book_pipeline.ingestion.math_fonts import GREEK
+    def prose_length(atoms):
+        length = 0
+        for atom in atoms:
+            content = atom['content']
+            if atom['kind'] == 'math':
+                # A restored one-symbol math leaf is still one printed
+                # symbol. TeX command/font names must not lengthen the prose
+                # and silently disable its existing pagination protection.
+                value = content.strip()
+                for _ in range(3):
+                    wrapper = re.fullmatch(
+                        r'\\(?:boldsymbol|bm|mathbf|mathrm|mathit|mathcal)\s*\{(.*)\}', value)
+                    if not wrapper:
+                        break
+                    value = wrapper[1].strip()
+                if (re.fullmatch(r'[A-Za-z]', value)
+                        or value.startswith('\\') and value[1:] in GREEK):
+                    content = 'X'
+            length += len(content)
+        return length
     for group, positions in index.groups.items():
         first,last=min(positions),max(positions)
         atoms=[index.atoms[n] for n in positions]
@@ -135,7 +156,7 @@ def colon_introductions(index, barriers=(), skipped=()):
         following=index.atoms[last+1]
         box=atoms[-1].get('bbox')
         next_box=following.get('bbox')
-        if (not 4<=len(text)<=120 or not text.endswith((':','：'))
+        if (not 4<=prose_length(atoms)<=120 or not text.endswith((':','：'))
                 or atoms[-1]['kind']!='text'
                 or following['page']!=atoms[0]['page']
                 or any(a['page']!=atoms[0]['page'] for a in atoms)
