@@ -265,8 +265,10 @@ def split_native_prose_paragraphs(rows, lookup):
 def split_indented_math_paragraphs(rows, lookup):
     """Recover indented prose starts without splitting inline math parts.
 
-    A short completed line, an ordinary capitalized inset line, subsequent
+    A completed line, an ordinary capitalized inset line, subsequent
     full-column wraps and consistent native baselines prove the boundary.
+    A full-width sentence end is accepted only on an initial lowercase
+    continuation line, with three following wraps at the common column edge.
     Scripts are assigned to the nearest full-size baseline. Every part must
     stay on one side of a cut; display math, lists and uncertain ink abstain.
     Coordinates are the normalized native span coordinates.
@@ -322,10 +324,16 @@ def split_indented_math_paragraphs(rows, lookup):
         for n in range(1,len(lines)-2):
             end,start = lines[n-1:n+1]
             first_ids = [sid for sid in text_ids if owners[sid] == n]
+            full_continuation = (
+                n == 1 and len(lines) >= 5
+                and re.match(r'[a-z]', end['text'].lstrip())
+                and abs(end['x0']-left) <= .003
+                and right-.08*width < end['x1'] <= right+.025*width
+                and all(abs(l['x0']-left) <= .003 for l in lines[n+1:n+4]))
             if (not first_ids or not re.match(r'[A-Z]', lookup[first_ids[0]]['text'].lstrip())
                     or re.search(r'Bold|CMBX', lookup[first_ids[0]].get('font',''), re.I)
                     or not re.search(r'[.!?][\"\u201d\u2019)]*$', end['text'])
-                    or end['x1'] > right-.08*width
+                    or (end['x1'] > right-.08*width and not full_continuation)
                     or not .025*width <= start['x0']-left <= .08*width
                     or abs(start['x1']-right) > .025*width
                     or any(abs(l['x0']-left) > .003 for l in lines[n+1:n+3])

@@ -29,6 +29,30 @@ def _overlapping_wrap_glyphs(groups, glyphs, adjacent, page):
                                         (c['bbox'][1]+c['bbox'][3])/2))
     for left, right in zip(groups, groups[1:]):
         a, b = box(left), box(right)
+        # A two-line union can include a separately serialized complete last
+        # line, including its subscripts. Use live baselines to give that line
+        # to the smaller box. The regular wrap checks below still decide
+        # whether it belongs to the preceding paragraph.
+        if (adjacent(left, right) and a.width >= .3*page.rect.width
+                and abs(a.x0-b.x0) <= .6 and a.y0 < b.y0 < a.y1
+                and abs(a.y1-b.y1) <= 2 and b.x1 <= a.x1+.6):
+            ink = [c for c in glyphs if inside(c, a+(-.6,-.6,.6,.6))]
+            tail = [c for c in glyphs if inside(c, b+(-.6,-.6,.6,.6))]
+            if ink and tail:
+                size = Counter(round(c['size'],1) for c in ink).most_common(1)[0][0]
+                normal = [c for c in tail if c['size'] >= .85*size]
+                if normal:
+                    y = median(c['origin'][1] for c in normal)
+                    prefix = [c for c in ink if c['origin'][1] < y-.3*size]
+                    prefix_ids = {id(c) for c in prefix}
+                    tail_ids = {id(c) for c in tail}
+                    if (prefix and all(abs(c['origin'][1]-y) <= .3*size for c in normal)
+                            and abs(min(c['bbox'][0] for c in normal)-a.x0) <= .25*size
+                            and not prefix_ids & tail_ids
+                            and {id(c) for c in ink} <= prefix_ids | tail_ids):
+                        result[left['group']] = prefix
+                        result[right['group']] = tail
+                        continue
         # Both boxes can retain the full column edge when a hyphenated word
         # ends at the start of their shared baseline. The live word ending,
         # period and following capital identify one boundary independently of

@@ -2176,7 +2176,8 @@ class Renderer:
         self.source_order_layout.extend(preceding_captions)
         from book_pipeline.publishing.caption_chains import continued_figure_captions
         floating_groups, caption_chains = continued_figure_captions(self.index, floating_groups,
-            {*starts, *ends}, skipped, {c['atom'] for c in self.decisions['corrections']})
+            {*starts, *ends}, skipped, {c['atom'] for c in self.decisions['corrections']},
+            pages=self.decisions.get('reviewed_figure_order_pages', []))
         for row in caption_chains:
             first = row['caption_groups'][0]
             limits = (caption_limits[first][0], row['hi'])

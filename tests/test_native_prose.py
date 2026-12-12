@@ -142,6 +142,66 @@ class NativeProseTests(unittest.TestCase):
                 for a,_,_ in index.fragments(*bounds)],['0','1'])
             self.assertEqual([a['id'] for a,_,_ in index.fragments(*row['note_ranges'][0])],['note'])
 
+    def overlapping_last_line(self, root, **options):
+        index=self.physical_lines(root,stop=True,
+            continuation='Compute all derivatives and explain the result.',**options)
+        first,tail=index.atoms[:2]
+        # The first extraction box also covers the entire second baseline.
+        first['bbox'][3]=tail['bbox'][3]-.001
+        tail['bbox'][2]=tail['bbox'][0]+pymupdf.get_text_length(tail['content'],fontsize=10)/500
+        return index
+
+    def test_reviewed_overlapping_whole_line_box_preserves_paragraph_and_anchors(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);index=self.overlapping_last_line(root);before=deepcopy(index.source)
+            self.assertEqual(fragmented_native_prose(index),[])
+            rows=fragmented_native_prose(index,reviewed_pages=[1])
+            self.assertEqual([(r['left'],r['right']) for r in rows],[('0','1')])
+            audit=write_project(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[],
+                reviewed_prose_pages=[1]),[],[],dict(title='Complete paragraph',author=''),
+                load_config(),root/'latex',sample_mode=True)
+            self.assertTrue(audit['coverage_complete'])
+            result=compile_project(root/'latex',{t:executable(t) for t in ('xelatex','latexmk')})
+            self.assertTrue(result['success'],result['log_tail'])
+            with pymupdf.open(root/'latex/main.pdf') as pdf:
+                self.assertIn('input. Compute',pdf[0].get_text())
+                self.assertTrue(set(audit['source_anchors'].values())<=pdf.resolve_names().keys())
+            self.assertEqual(index.source,before)
+
+    def test_overlapping_whole_line_boxes_keep_structural_and_live_geometry_barriers(self):
+        for defect in ('indent','gap','short','bold','two_lines','ocr','edited','excluded','heading','page'):
+            with self.subTest(defect=defect),tempfile.TemporaryDirectory() as name:
+                options={'indent':15} if defect=='indent' else {'leading':24} if defect=='gap' else {'short':True} if defect=='short' else {}
+                index=self.overlapping_last_line(Path(name),**options);changed=[];excluded=[]
+                if defect=='bold':
+                    # A separate numbered item must remain independent.
+                    with pymupdf.open(index.source['source_pdf']) as pdf:
+                        p=pdf[0];p.add_redact_annot(pymupdf.Rect(40,100,400,130));p.apply_redactions()
+                        p.insert_text((40,112),'2. A separate numbered item.',fontsize=10,fontname='hebo')
+                        path=Path(name)/'list.pdf';pdf.save(path)
+                    index.source['source_pdf']=str(path)
+                if defect=='two_lines':index.atoms[1]['bbox'][1]=index.atoms[0]['bbox'][1]
+                if defect=='ocr':index.atoms[1]['extraction_method']='ocr'
+                if defect=='edited':changed=['1']
+                if defect=='excluded':excluded=[dict(lo=index.prefix[1],hi=index.prefix[2])]
+                if defect=='heading':index.atoms[1]['role']='paragraph_title'
+                if defect=='page':index.atoms[1]['page']=1
+                self.assertEqual(fragmented_native_prose(index,exclusions=excluded,changed=changed,reviewed_pages=[1]),[])
+
+    def test_overlap_partition_cannot_trade_a_duplicated_script_for_missing_ink(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);index=self.overlapping_last_line(root)
+            path=root/'script.pdf'
+            with pymupdf.open(index.source['source_pdf']) as pdf:
+                pdf[0].insert_text((120,108),'2',fontsize=6)
+                pdf.save(path)
+            index.source['source_pdf']=str(path)
+            # One raised glyph is inside both partitions while a final period
+            # falls outside the tail box. Equal glyph counts do not prove
+            # complete, disjoint ownership.
+            index.atoms[1]['bbox'][2]-=(pymupdf.get_text_length('.',fontsize=10)+.3)/500
+            self.assertEqual(fragmented_native_prose(index,reviewed_pages=[1]),[])
+
     def test_final_short_line_can_finish_a_filled_source_column(self):
         with tempfile.TemporaryDirectory() as name:
             index = self.physical_lines(Path(name))

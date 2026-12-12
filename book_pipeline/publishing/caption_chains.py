@@ -4,7 +4,55 @@ import re
 from book_pipeline.structure.headings import valid_box
 
 
-def continued_figure_captions(index, floats, barriers=(), skipped=(), changed=()):
+def _reviewed_common_box(index, owned, following, pages, changed):
+    """A reviewed caption container can hold several serialized text groups.
+
+    Overlapping boxes alone do not prove continuity. Require one live bold
+    figure label, its translated number, a separate image above, and no
+    independently boxed ink inside the complete caption container.
+    """
+    from pathlib import Path
+    from book_pipeline.publishing.native_lateral import _live_lateral_caption_label
+    captions = [a for a in owned if a['role'] in {'image_caption', 'chart_caption'}]
+    pictures = [a for a in owned if a['kind'] == 'image']
+    if not captions or len(pictures) != 1 or following[0]['page']+1 not in pages:
+        return False
+    box = captions[0].get('bbox')
+    if (not valid_box(box) or any(a.get('bbox') != box for a in [*captions, *following])
+            or not valid_box(pictures[0].get('bbox'))
+            or not 0 <= box[1]-pictures[0]['bbox'][3] <= .04):
+        return False
+    members = []
+    for atom in index.atoms:
+        b = atom.get('bbox')
+        if (atom['page'] != following[0]['page'] or not valid_box(b)
+                or min(b[2], box[2]) <= max(b[0], box[0])
+                or min(b[3], box[3]) <= max(b[1], box[1])):
+            continue
+        if (b != box or atom['kind'] not in {'text', 'math'}
+                or atom['role'] != captions[0]['role'] or atom['id'] in changed
+                or atom.get('source_panel') or atom.get('recovery_issue')):
+            return False
+        members.append(atom)
+    positions = [index.ids[a['id']] for a in members]
+    if not positions or positions != list(range(min(positions), max(positions)+1)):
+        return False
+    group = dict(atoms=captions, bbox=box, page=following[0]['page'])
+    if not _live_lateral_caption_label(index, group):
+        return False
+    source = index.source.get('source_pdf')
+    if not source or not Path(source).is_file():
+        return False
+    import pymupdf
+    with pymupdf.open(source) as pdf:
+        page = pdf[following[0]['page']]
+        clip = pymupdf.Rect(*(v*(page.rect.width if n%2==0 else page.rect.height)
+                              for n,v in enumerate(box)))+(-.6,-.6,.6,.6)
+        text = page.get_text(clip=clip)
+    return len(re.findall(r'(?:Figure|Fig\.?|图)\s*\d+(?:[.\-]\d+)*', text, re.I)) == 1
+
+
+def continued_figure_captions(index, floats, barriers=(), skipped=(), changed=(), *, pages=()):
     result = dict(floats)
     rows = []
     for group, (lo, hi, kind) in floats.items():
@@ -41,7 +89,9 @@ def continued_figure_captions(index, floats, barriers=(), skipped=(), changed=()
             if (any(a['kind'] not in {'text','math'} or a['role'] != role
                     or a['page'] != owned[-1]['page'] or a.get('recovery_issue')
                     or a.get('source_panel') or a['id'] in changed for a in [*tail, *atoms])
-                    or not b or not c or not -.002 <= c[1]-b[3] <= .012
+                    or not b or not c
+                    or not (-.002 <= c[1]-b[3] <= .012
+                            or b == c and _reviewed_common_box(index, owned, atoms, pages, changed))
                     or abs(c[0]-b[0]) > .012 or min(b[2],c[2])-max(b[0],c[0]) <= .03
                     or re.match(r'(?:Fig(?:ure)?\.?|图|Table|表)\s*\d', text, re.I)
                     or any(lo < p < end for p in barriers)

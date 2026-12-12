@@ -81,3 +81,36 @@ class CaptionChainTests(unittest.TestCase):
                 self.assertAlmostEqual(first.y0,tail.y0,delta=1)
                 blocks=[b[4] for b in page.get_text('blocks') if b[6]==0]
                 self.assertTrue(any('complete caption' in b and 'Its final sentence.' in b for b in blocks))
+
+    def test_reviewed_shared_container_requires_live_unique_bold_label_and_ownership(self):
+        with tempfile.TemporaryDirectory() as name:
+            path=Path(name)/'source.pdf'
+            for defect in ('none','unreviewed','number','regular','second_label','intruder',
+                           'image_overlap','separate_box','edited','barrier','skip','panel'):
+                with self.subTest(defect=defect):
+                    with pymupdf.open() as pdf:
+                        p=pdf.new_page(width=600,height=800)
+                        p.insert_text((90,430),'Figure 1.1',fontname='hebo' if defect!='regular' else 'helv')
+                        p.insert_text((155,430),'A complete caption.')
+                        p.insert_text((90,447),'Its remaining sentences stay together.')
+                        if defect=='second_label':p.insert_text((90,460),'Figure 1.2',fontname='hebo')
+                        pdf.save(path)
+                    index=self.source();index.source['source_pdf']=str(path)
+                    for atom in index.atoms[1:4]:atom['bbox']=[.15,.52,.75,.58]
+                    if defect=='number':index.atoms[1]['content']='Figure 1.2 Wrong number.'
+                    if defect=='intruder':index.atoms[4]['bbox']=[.15,.56,.7,.58]
+                    if defect=='image_overlap':index.atoms[0]['bbox'][3]=.54
+                    if defect=='separate_box':index.atoms[2]['bbox']=[.16,.52,.75,.58]
+                    if defect=='panel':index.atoms[3]['source_panel']='unreviewed'
+                    before=deepcopy(index.source);floats={'image':(0,index.prefix[2],'figure')}
+                    result,rows=continued_figure_captions(index,floats,
+                        barriers=[index.prefix[2]] if defect=='barrier' else [],
+                        skipped=[(index.prefix[2],index.prefix[3])] if defect=='skip' else [],
+                        changed=['last'] if defect=='edited' else [],
+                        pages=[] if defect=='unreviewed' else [1])
+                    self.assertEqual(index.source,before)
+                    if defect=='none':
+                        self.assertEqual(result['image'],(0,index.prefix[4],'figure'))
+                        self.assertEqual(rows[0]['caption_groups'],['caption','tail','last'])
+                    else:self.assertEqual((result,rows),(floats,[]))
+                    path.unlink()
