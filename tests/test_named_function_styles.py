@@ -13,6 +13,98 @@ from book_pipeline.publishing.native_latin_style_review import native_named_func
 
 
 class NamedFunctionStyleTests(unittest.TestCase):
+    def test_sans_neighbor_name_does_not_hide_other_function_weight_errors(self):
+        correct = (r'\mathbf{Encode}[\mathbf{h}_i+'
+                   r'\sum_{j\in{\textstyle\mathrm{nb}}[i]}\mathbf{h}_j]')
+        wrong = correct.replace(r'\mathbf{Encode}', r'\mathrm{Encode}').replace(
+            r'\mathrm{nb}', r'\mathsf{nb}')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'source.tex').write_text(r'\documentclass{article}\usepackage{amsmath}'
+                r'\begin{document}\['+correct+r'\]\end{document}')
+            subprocess.run([executable('xelatex'), '-interaction=batchmode',
+                '-halt-on-error', 'source.tex'], cwd=root, check=True,
+                capture_output=True, timeout=90)
+            with pymupdf.open(root/'source.pdf') as pdf:
+                page = pdf[0]
+                spans = [s for b in page.get_text('rawdict')['blocks']
+                         for line in b.get('lines',[]) for s in line['spans']]
+                clip = page.rect
+                neighbor = next(s for s in spans if ''.join(c['c'] for c in s['chars']).strip()=='nb')
+                argument = next(s for s in spans if any(c['c']=='i' and
+                    c['origin'][0]>neighbor['bbox'][2] for c in s['chars']))
+                self.assertGreater(neighbor['size'], 1.2*argument['size'])
+            before = deepcopy(spans)
+            rows = native_named_function_styles(wrong, spans, clip)
+            self.assertEqual({r['name'] for r in rows}, {'Encode','nb'})
+            self.assertEqual(next(r for r in rows if r['name']=='nb')['tex_styles'],
+                             {'sans_upright':1})
+            self.assertEqual(native_named_function_styles(correct, spans, clip), [])
+            for formula in [wrong+'+\\unknown{x}',
+                            r'\mathbf{\mathsf{Encode}}[x]']:
+                self.assertEqual(native_named_function_styles(formula, spans, clip), [])
+            self.assertEqual([r['name'] for r in native_named_function_styles(
+                wrong+r'+\mathsf{nb}[i]', spans, clip)], ['Encode'])
+            self.assertEqual(spans, before)
+
+    def test_builtin_extrema_with_complex_limits_require_complete_native_name(self):
+        spans = [dict(font='CMBX10', chars=[
+            dict(c=c, bbox=(10+8*n,20,15+8*n,30))
+            for n,c in enumerate('max')])]
+        clip = pymupdf.Rect(0,0,100,100)
+        formula = r'\max_{i\in\mathrm{nb}[j]}[\mathbf{u}_i]'
+        before = deepcopy(spans)
+        row, = native_named_function_styles(formula, spans, clip)
+        self.assertEqual(row['name'], 'max')
+        self.assertEqual(row['native_styles'], {'bold_upright':1})
+        self.assertEqual(row['tex_styles'], {'upright':1})
+        self.assertEqual(native_named_function_styles(
+            formula.replace(r'\max', r'\boldsymbol{\max}'), spans, clip), [])
+        self.assertEqual(native_named_function_styles(formula.replace(
+            r'\max', r'\operatorname*{\mathbf{max}}'), spans, clip), [])
+        row, = native_named_function_styles(formula.replace(
+            r'\max', r'\operatorname*{max}'), spans, clip)
+        self.assertEqual(row['name'], 'max')
+        for value in [r'\maxim[x]', r'\\max[x]', r'\text{\max}',
+                      r'\max[x]+\max[y]', '% '+formula,
+                      r'\mathbf{\max}[x]', r'\unknown{\max}[x]']:
+            with self.subTest(value=value):
+                self.assertEqual(native_named_function_styles(value, spans, clip), [])
+        self.assertEqual(native_named_function_styles(
+            formula, spans, pymupdf.Rect(12,0,100,100)), [])
+        self.assertEqual(native_named_function_styles(formula,
+            [{**spans[0], 'font':'Unknown'}], clip), [])
+        self.assertEqual(spans, before)
+
+    def test_bold_extremum_retains_its_operator_limit_in_actual_pdf(self):
+        correct = r'\operatorname*{\mathbf{max}}_{i\in B}[\mathbf{u}_i]'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'limit.tex').write_text(r'\documentclass{article}\usepackage{amsmath}'
+                r'\begin{document}\['+correct+r'\]\end{document}')
+            subprocess.run([executable('xelatex'), '-interaction=batchmode',
+                '-halt-on-error', 'limit.tex'], cwd=root, check=True,
+                capture_output=True, timeout=90)
+            with pymupdf.open(root/'limit.pdf') as pdf:
+                page = pdf[0]
+                spans = [s for b in page.get_text('dict')['blocks']
+                         for l in b.get('lines',[]) for s in l['spans']]
+                name = next(s for s in spans if s['text'] == 'max')
+                limit = next(s for s in spans if s['text'] == 'B')
+                self.assertEqual(name['font'], 'CMBX10')
+                self.assertGreater(limit['origin'][1]-name['origin'][1], 4)
+                self.assertLess(limit['bbox'][0], name['bbox'][2])
+                rect = page.rect
+            atom = dict(id='a',group='g',page=0,kind='display_math',role='equation',
+                        content=correct,length=len(correct),bbox=[.05,.05,.95,.95])
+            index = SourceIndex(dict(source_pdf=str(root/'limit.pdf'),atoms=[atom]))
+            self.assertEqual(native_formula_issues(index), [])
+            index.atoms[0]['content'] = correct.replace(
+                r'\operatorname*{\mathbf{max}}', r'\max')
+            rows = native_formula_issues(index)
+            self.assertTrue(any(r['reason']=='possible_named_function_style_mismatch'
+                                for r in rows))
+
     @classmethod
     def setUpClass(cls):
         tex = executable('xelatex')

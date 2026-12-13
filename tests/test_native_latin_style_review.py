@@ -16,6 +16,43 @@ from book_pipeline.publishing.environment import executable
 
 
 class NativeLatinStyleReviewTests(unittest.TestCase):
+    def test_sans_letters_have_their_own_style_and_require_known_complete_ink(self):
+        formula = r'\mathsf{u}+{\textstyle\mathrm{u}}'
+        self.assertEqual(tex_latin_styles(formula), Counter({
+            ('u', 'sans_upright'):1, ('u', 'upright'):1}))
+        spans = [dict(font=font, chars=[dict(c='u', bbox=(x,20,x+5,30))])
+                 for font,x in [('ABCDEF+CMSS10',10),('LMRoman10-Regular',20)]]
+        before = deepcopy(spans); clip = pymupdf.Rect(0,0,100,100)
+        self.assertEqual(native_latin_style_mismatches(formula, spans, clip), ([], []))
+        rows, _ = native_latin_style_mismatches(r'\mathrm{u}+\mathrm{u}', spans, clip)
+        self.assertEqual(rows[0]['native_styles'], {'sans_upright':1, 'upright':1})
+        for value in [r'\mathsf u', r'\mathsf{\mathbf{u}}', r'\boldsymbol{\mathsf{u}}']:
+            self.assertIsNone(tex_latin_styles(value))
+        for font in ['UnknownSans', 'LMSans10-Bold', 'CMSSI10']:
+            unknown = [{**spans[0], 'font':font}, spans[1]]
+            self.assertEqual(native_latin_style_mismatches(formula, unknown, clip), ([], []))
+        self.assertEqual(spans, before)
+
+    def test_matrix_rows_keep_scalar_function_and_vector_styles(self):
+        formula = (r'a[\boldsymbol{\phi}^T\begin{bmatrix}'
+                   r'\mathbf{u}_i\\\mathbf{v}_j\end{bmatrix}]')
+        self.assertEqual(tex_latin_styles(formula), Counter({
+            ('a', 'italic'):1, ('T', 'italic'):1,
+            ('u', 'bold_upright'):1, ('i', 'italic'):1,
+            ('v', 'bold_upright'):1, ('j', 'italic'):1}))
+        spans = [dict(font='LMRoman10-Regular', chars=[
+            dict(c='a', bbox=(10,20,15,30))])]
+        rows, _ = native_latin_style_mismatches(formula, spans,
+                                               pymupdf.Rect(0,0,100,100))
+        self.assertEqual([r['symbol'] for r in rows], ['a'])
+        self.assertEqual(native_latin_style_mismatches(
+            formula.replace('a[', r'\mathrm{a}['), spans,
+            pymupdf.Rect(0,0,100,100)), ([], []))
+        for value in [r'\begin{bmatrix}x\end{aligned}',
+                      r'\begin{bmatrix}x', r'x\end{bmatrix}',
+                      r'\begin{bmatrix}\unknown{x}\end{bmatrix}']:
+            self.assertIsNone(tex_latin_styles(value))
+
     def test_split_optimization_operator_counts_parameters_and_abstains_on_extra_math(self):
         for operator in [r'\arg\max', r'\arg \min']:
             self.assertEqual(tex_latin_styles(
@@ -39,7 +76,7 @@ class NativeLatinStyleReviewTests(unittest.TestCase):
     def test_unknown_and_ambiguous_tex_abstains(self):
         for formula in [r'\symbf{f}',r'\mathbf f',r'\mathbf{f',r'f}',
                         r'\mathbf{\mathrm{f}}',r'\begin{array}{c}f\end{array}',
-                        r'\mathsf{f}',r'\foo{f}',r'\def\f{f}',
+                        r'\foo{f}',r'\def\f{f}',
                         r'\underset{x}{x_i}', r'\underset x{\mathrm{argmin}}',
                         r'\underset{\symbf{x}}{\mathrm{argmin}}',
                         r'\underset{x}{\mathsf{argmin}}']:

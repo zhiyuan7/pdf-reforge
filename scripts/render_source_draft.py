@@ -91,6 +91,7 @@ decisions=dict(corrections=corrections,joins=[],exclusions=exclusions,bold_spans
     source_styles={a:runs for a,runs in source_styles.items() if a in index.ids})
 from book_pipeline.publishing.source_footnotes import source_page_footnotes, footnote_review_items, footnote_label_gaps
 reviewed=read(args.source/'manifest.json').get('reviewed_layout', {})
+decisions['reviewed_equation_tag_atoms']=reviewed.get('equation_tag_atoms', [])
 from book_pipeline.publishing.native_ink_review import native_mixed_ink_issues, REVIEW_METHOD as INK_REVIEW_METHOD
 save(output/'native-ink-review.json',dict(source_middle_sha256=index.source['mineru_sha256'],
     method=INK_REVIEW_METHOD, status='candidates_require_original_page_comparison',

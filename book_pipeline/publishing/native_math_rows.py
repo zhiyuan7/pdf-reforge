@@ -170,6 +170,113 @@ def _top_level_relations(body):
     return None if stack else relations
 
 
+def _tag_alignment_rows(body):
+    aligned = re.fullmatch(r'\\begin\{aligned\}(.*?)\\end\{aligned\}', body, re.S)
+    if aligned:
+        if re.search(r'\\(?:begin|end|text|substack)\b', aligned[1]):
+            return None
+        return 'aligned', aligned[1].split(r'\\')
+    array = re.fullmatch(r'\\begin\{array\}\{\s*r\s*c\s*l\s*\}(.*?)\\end\{array\}', body, re.S)
+    if not array or re.search(r'\\(?:text|substack)\b', array[1]):
+        return None
+    # Only one-column inner arrays are admitted. Their row breaks belong to
+    # the matrix, not the outer derivation; ambiguous environments abstain.
+    rows, start, depth = [], 0, 0
+    tokens = re.finditer(r'\\begin\{([^}]+)\}(?:\{([^}]+)\})?|\\end\{([^}]+)\}|\\\\', array[1])
+    for token in tokens:
+        if token[1]:
+            if depth or token[1] != 'array' or (token[2] or '').strip() != 'c':
+                return None
+            depth = 1
+        elif token[3]:
+            if depth != 1 or token[3] != 'array':
+                return None
+            depth = 0
+        elif not depth:
+            rows.append(array[1][start:token.start()]); start = token.end()
+    if depth:
+        return None
+    rows.append(array[1][start:])
+    return 'array', rows
+
+
+def native_bottom_aligned_tag(atom, content, source_pdf, *, reviewed=False):
+    """Retain a multiline display's final-row number when live glyphs prove it.
+
+    A trailing TeX tag alone says nothing about its vertical position. Require
+    one aligned or relation-column array, one native relation per row and an
+    exact numeric label on the last relation's baseline. Edited, scanned and
+    ambiguous displays keep their existing layout.
+    """
+    if (atom['kind'] != 'display_math'
+            or atom.get('extraction_method') not in ({'native', 'ocr'} if reviewed else {'native'})
+            or content != atom['content'] or atom.get('recovery_issue')
+            or not source_pdf or not Path(source_pdf).is_file()
+            or not valid_box(atom.get('bbox')) or len(content) > 3000
+            or re.search(r'(?<!\\)%', content)):
+        return None
+    tags = formula_tags(content)
+    if len(tags) != 1 or content[tags[0]['end']:].strip():
+        return None
+    number = re.fullmatch(r'\\tag\{([0-9]+(?:\.[0-9]+)*)\}', tags[0]['tex'])
+    body = content[:tags[0]['start']].strip()
+    alignment = _tag_alignment_rows(body)
+    if not number or not alignment:
+        return None
+    environment, rows = alignment
+    if not 2 <= len(rows) <= 12:
+        return None
+    for row in rows:
+        relations = _top_level_relations(row)
+        cells = row.split('&')
+        valid_cells = (len(cells) == 2 and row[:relations[0]].rstrip().endswith('&')
+                       if environment == 'aligned' and relations else
+                       len(cells) == 3 and cells[1].strip() == '=')
+        if (not relations or len(relations) != 1 or not valid_cells
+                or environment == 'array' and row.count('=') != 1
+                or not row[relations[0]+1:].strip()
+                or row.lstrip().startswith('[')):
+            return None
+    import pymupdf
+    with pymupdf.open(source_pdf) as pdf:
+        if not 0 <= atom['page'] < len(pdf):
+            return None
+        page = pdf[atom['page']]
+        b = atom['bbox']
+        box = pymupdf.Rect(b[0]*page.rect.width, b[1]*page.rect.height,
+                           b[2]*page.rect.width, b[3]*page.rect.height) + (-.75, -.75, .75, .75)
+        lines = [[(c, s['size']) for s in line['spans'] for c in s['chars']
+                  if box.contains(pymupdf.Rect(c['bbox']).tl +
+                                  (pymupdf.Rect(c['bbox']).br-pymupdf.Rect(c['bbox']).tl)*.5)]
+                 for block in page.get_text('rawdict')['blocks']
+                 for line in block.get('lines', []) if line.get('dir') == (1., 0.)]
+    equals = [(c, s) for line in lines for c, s in line if c['c'] == '=']
+    size = max((s for _, s in equals), default=0)
+    equals = sorted((c for c, s in equals if s >= .85*size), key=lambda c:c['origin'][1])
+    if (len(equals) != len(rows)
+            or max(c['origin'][0] for c in equals)-min(c['origin'][0] for c in equals) > .5*size
+            or any(not .7*size <= b['origin'][1]-a['origin'][1] <= 4*size
+                   for a, b in zip(equals, equals[1:]))):
+        return None
+    label = '(' + number[1] + ')'
+    matches = []
+    for line in lines:
+        text = ''.join(c['c'] for c, _ in line)
+        for match in re.finditer(re.escape(label), text):
+            chars = line[match.start():match.end()]
+            if all(.85*size <= s <= 1.15*size
+                   and c['origin'][0] > max(e['origin'][0] for e in equals)+size
+                   for c, s in chars):
+                matches.append(chars)
+    if len(matches) != 1 or any(abs(c['origin'][1]-equals[-1]['origin'][1]) > .25*size
+                                for c, _ in matches[0]):
+        return None
+    return dict(content=content.replace(r'\begin{'+environment+'}', r'\begin{'+environment+'}[b]', 1),
+                environment=environment,
+                native_relation_baselines=[c['origin'] for c in equals],
+                native_tag_baseline=matches[0][0][0]['origin'][1])
+
+
 def native_math_rows(atom, content, source_pdf):
     if (atom['kind'] != 'display_math' or atom.get('extraction_method') != 'native'
             or content != atom['content'] or atom.get('recovery_issue')

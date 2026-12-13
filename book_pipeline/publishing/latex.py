@@ -997,6 +997,9 @@ class Renderer:
                 self.tex_compatibility.append(dict(atom=atom['id'], original=content, rendered=rows,
                     evidence=['native equals-sign baselines confirm source equation rows; aligned layout preserves every mathematical token and equation number']))
                 content = rows
+            from book_pipeline.publishing.native_math_rows import native_bottom_aligned_tag
+            bottom = native_bottom_aligned_tag(atom, content, self.index.source.get('source_pdf'),
+                reviewed=atom['id'] in self.decisions.get('reviewed_equation_tag_atoms', ()))
             compatible,evidence=math_compatibility(content)
             if evidence:
                 self.tex_compatibility.append({'atom':atom['id'],'original':content,'rendered':compatible,'evidence':evidence})
@@ -1085,7 +1088,22 @@ class Renderer:
                                    getattr(self, 'horizontal_math_cell_ids', ()) else None)
                     if cell_number:
                         tag = r'\hfill\mbox{(' + cell_number[1] + ')}'
-                    tex = "\\BookMath[" + ("48pt" if tag else "0pt") + "]{" + tex + "}" + tag
+                    measured = "\\BookMath[" + ("48pt" if tag else "0pt") + "]{" + tex + "}"
+                    if bottom and not display_row:
+                        # Measure the alternate baseline, but retain the
+                        # centered body box so adjacent prose does not reflow.
+                        environment = bottom['environment']
+                        lower = r'\BookMath[48pt]{' + tex.replace(
+                            r'\begin{' + environment + '}',
+                            r'\begin{' + environment + '}[b]', 1) + '}'
+                        number = re.fullmatch(r'\\tag\{([0-9]+(?:\.[0-9]+)*)\}', tag)[1]
+                        tag = r'\tag*{\BookFinalRowTag{' + measured + '}{' + lower + '}{' + number + '}}'
+                        self.tex_compatibility.append(dict(atom=atom['id'], original=content,
+                            rendered=measured+tag, evidence=[
+                                'exact native numeric tag shares the final aligned relation baseline; centered body dimensions retained'],
+                            native_relation_baselines=bottom['native_relation_baselines'],
+                            native_tag_baseline=bottom['native_tag_baseline']))
+                    tex = measured + tag
             if display_row:
                 return "\n% source-atom: " + atom['id'] + "\n" + tex + "\n% end-source-atom: " + atom['id'] + "\n"
             return "\n% source-atom: " + atom["id"] + "\n\\begin{equation*}\n" + tex + "\n\\end{equation*}\n% end-source-atom: " + atom["id"] + "\n"

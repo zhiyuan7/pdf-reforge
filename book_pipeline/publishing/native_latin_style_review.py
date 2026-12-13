@@ -9,14 +9,16 @@ def tex_latin_styles(formula):
     """Interpret a bounded TeX subset, abstaining on macros or font ambiguity."""
     tokens = re.findall(r'%[^\n]*|\\[A-Za-z]+|\\.|[{}]|[^\\{}%]+', formula)
     counts = Counter()
+    environments = []
     styles = {'mathrm': 'upright', 'mathbf': 'bold_upright',
+              'mathsf': 'sans_upright',
               'mathit': 'italic', 'mathnormal': 'italic',
               'boldsymbol': 'bold_italic', 'bm': 'bold_italic'}
     hidden = {'text', 'operatorname', 'tag'}
     transparent = set(GREEK) | set(('frac sqrt hat widehat bar overline underline '
         'left right sum prod int log ln exp min max lim infty cdot times '
         'partial nabla leq geq neq in notin mid bullet quad qquad limits '
-        'nolimits big Big bigg Bigg bigl bigr Bigl Bigr ldots cdots').split())
+        'nolimits big Big bigg Bigg bigl bigr Bigl Bigr ldots cdots textstyle').split())
 
     def group(pos, style='italic', nested=False, styled=False, skip=False):
         while pos < len(tokens):
@@ -52,12 +54,22 @@ def tex_latin_styles(formula):
                         if remaining < 0:
                             raise ValueError('partial operator token')
                 elif name in styles or name in hidden or name in {'begin', 'end'}:
+                    if (name == 'operatorname' and pos < len(tokens)
+                            and tokens[pos].strip() == '*'):
+                        pos += 1
                     while pos < len(tokens) and tokens[pos].isspace(): pos += 1
                     if pos == len(tokens) or tokens[pos] != '{':
                         raise ValueError('unbraced command')
                     if name in {'begin', 'end'}:
-                        if tokens[pos:pos+3] != ['{', 'aligned', '}']:
+                        if (pos+2 >= len(tokens) or tokens[pos] != '{'
+                                or tokens[pos+1] not in {'aligned', 'bmatrix'}
+                                or tokens[pos+2] != '}'):
                             raise ValueError('unsupported environment')
+                        environment = tokens[pos+1]
+                        if name == 'begin':
+                            environments.append(environment)
+                        elif not environments or environments.pop() != environment:
+                            raise ValueError('unmatched environment')
                         pos += 3
                     else:
                         if name in styles and styled:
@@ -73,6 +85,8 @@ def tex_latin_styles(formula):
 
     try:
         group(0)
+        if environments:
+            raise ValueError('unclosed environment')
     except ValueError:
         return None
     return counts
@@ -110,25 +124,55 @@ def native_named_function_styles(formula, spans, clip):
     formula = ''.join(token for token in re.findall(
         r'%[^\n]*|\\[A-Za-z]+|\\.|[{}]|[^\\{}%]+', formula)
         if not token.startswith('%'))
+    # A size-only group around a complete function head leaves its font and
+    # call intact. Normalize this review view after the full TeX validation;
+    # keep the argument outside, where it may use a smaller script size.
+    formula = re.sub(
+        r'\{\s*\\textstyle\s*(\\(?:mathrm|mathbf|mathsf|mathit)\s*'
+        r'\{\s*[A-Za-z]{2,24}\s*\})\s*\}', r'\1', formula)
     styles = {'mathrm': 'upright', 'text': 'upright', 'operatorname': 'upright',
+              'mathsf': 'sans_upright',
               'mathbf': 'bold_upright', 'mathit': 'italic',
               'boldsymbol': 'bold_italic', 'bm': 'bold_italic'}
     pattern = re.compile(
-        r'\\(mathrm|text|operatorname|mathbf|mathit|boldsymbol|bm)\s*'
+        r'\\(mathrm|text|operatorname|mathbf|mathit|boldsymbol|bm|mathsf)\s*'
         r'\{\s*([A-Za-z]{2,24})\s*\}\s*'
         r'(?:_\s*(?:\{[A-Za-z0-9]+\}|[A-Za-z0-9])\s*)?'
         r'(?:\\left\s*)?\[')
     tex = defaultdict(Counter)
-    for match in pattern.finditer(formula):
+    def parents_at(position):
         parents = []
-        for token in re.finditer(r'\\([A-Za-z]+)\s*\{|[{}]', formula[:match.start()]):
+        for token in re.finditer(r'\\([A-Za-z]+)\*?\s*\{|[{}]', formula[:position]):
             if token[0] == '}':
                 if parents: parents.pop()
             else:
                 parents.append(token[1])
+        return parents
+
+    for match in pattern.finditer(formula):
+        parents = parents_at(match.start())
         if any(parent in styles for parent in parents):
             return []  # An enclosing font/text command changes the semantics.
         tex[match[2]][styles[match[1]]] += 1
+    # A starred operator explicitly owns its limits, even when the limit is
+    # a set expression. Keep a bold name inside that operator intact.
+    for match in re.finditer(
+            r'(?<!\\)\\operatorname\*\s*\{\s*(?:\\mathbf\s*\{\s*'
+            r'([A-Za-z]{2,24})\s*\}|([A-Za-z]{2,24}))\s*\}', formula):
+        if any(parent in styles for parent in parents_at(match.start())):
+            return []
+        tex[match[1] or match[2]]['bold_upright' if match[1] else 'upright'] += 1
+    # Built-in extrema remain operators with arbitrary subscript expressions.
+    # Their letters are upright even inside boldsymbol; do not treat them as
+    # three independent variables or require the limit to be a simple token.
+    for match in re.finditer(r'(?<!\\)\\(min|max)(?![A-Za-z])', formula):
+        parents = parents_at(match.start())
+        if any(parent in {'text', 'operatorname'} for parent in parents):
+            continue
+        fonts = [parent for parent in parents if parent in styles]
+        if fonts and fonts != ['boldsymbol'] and fonts != ['bm']:
+            return []
+        tex[match[1]]['bold_upright' if fonts else 'upright'] += 1
     result = []
     for name, counts in sorted(tex.items()):
         native, glyphs, uncertain = Counter(), [], False
@@ -146,7 +190,8 @@ def native_named_function_styles(formula, spans, clip):
                 style = ('bold_upright' if re.fullmatch(r'CMBX\d+|LMRoman\d+-Bold', font) else
                          'upright' if re.fullmatch(r'CMR\d+|LMRoman\d+-Regular', font) else
                          'bold_italic' if re.fullmatch(r'CMMIB\d+|LMRoman\d+-BoldItalic', font) else
-                         'italic' if re.fullmatch(r'CMMI\d+|LMRoman\d+-Italic', font) else None)
+                         'italic' if re.fullmatch(r'CMMI\d+|LMRoman\d+-Italic', font) else
+                         'sans_upright' if re.fullmatch(r'CMSS\d+|LMSans\d+-Regular', font) else None)
                 uncertain |= style is None
                 native[style] += 1
                 glyphs.extend(dict(symbol=c['c'], font=span['font'], bbox=list(c['bbox']))
@@ -176,7 +221,8 @@ def native_latin_style_mismatches(formula, spans, clip):
         style = ('bold_italic' if re.fullmatch(r'CMMIB\d+|LMRoman\d+-BoldItalic', font) else
                  'italic' if re.fullmatch(r'CMMI\d+|LMRoman\d+-Italic', font) else
                  'bold_upright' if re.fullmatch(r'CMBX\d+|LMRoman\d+-Bold', font) else
-                 'upright' if re.fullmatch(r'CMR\d+|LMRoman\d+-Regular', font) else None)
+                 'upright' if re.fullmatch(r'CMR\d+|LMRoman\d+-Regular', font) else
+                 'sans_upright' if re.fullmatch(r'CMSS\d+|LMSans\d+-Regular', font) else None)
         if style is None:
             unknown.add(glyph['symbol'])
         else:

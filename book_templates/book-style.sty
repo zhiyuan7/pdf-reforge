@@ -90,6 +90,19 @@
  \ifdim\wd\BookMathBox>\BookMathWidth
   \resizebox{\BookMathWidth}{!}{\usebox{\BookMathBox}}%
  \else\usebox{\BookMathBox}\fi\endgroup}
+% Move only a verified final-row number. The displayed body keeps its
+% centered dimensions; the alternate box measures the baseline displacement,
+% including any width reduction performed by BookMath.
+\newsavebox{\BookTagCenterBox}
+\newsavebox{\BookTagBottomBox}
+\newdimen\BookTagShift
+\NewDocumentCommand{\BookFinalRowTag}{m m m}{%
+ \begingroup
+ \sbox{\BookTagCenterBox}{$\displaystyle #1$}%
+ \sbox{\BookTagBottomBox}{$\displaystyle #2$}%
+ \BookTagShift=\dimexpr\ht\BookTagCenterBox-\ht\BookTagBottomBox\relax
+ \raisebox{\BookTagShift}[0pt][0pt]{(#3)}%
+ \endgroup}
 % Explanatory displays wrap at prose spaces at the normal text size. Formula
 % fragments remain native math; a long explanation must not shrink the row.
 \newcommand{\BookProseMath}[1]{\parbox{\linewidth}{%

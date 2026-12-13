@@ -203,6 +203,20 @@ def fragmented_native_prose(index, registry=(), exclusions=(), changed=(), *, ma
                 # of its final line. The smaller adjacent box owns that tail.
                 tails = []
                 for other in page_groups:
+                    # A reviewed multiline box can also enclose an earlier
+                    # first-line prefix. That smaller preceding block owns
+                    # its ink; otherwise this body appears to start before
+                    # the prefix ends and the same-baseline join is lost.
+                    prefix = (number+1 in reviewed_pages and adjacent(other, group))
+                    if prefix:
+                        c = other['bbox']
+                        head = pymupdf.Rect(c[0]*page.rect.width, c[1]*page.rect.height,
+                                           c[2]*page.rect.width, c[3]*page.rect.height)
+                        if (expanded.contains(head) and head.height < .75*box.height
+                                and head.width < .8*box.width
+                                and abs(head.x0-box.x0) <= .6
+                                and abs(head.y0-box.y0) <= .6):
+                            tails.append(head + (-.1, -.1, .1, .1))
                     if not adjacent(group, other):
                         continue
                     c = other['bbox']

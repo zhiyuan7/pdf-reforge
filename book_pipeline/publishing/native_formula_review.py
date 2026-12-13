@@ -10,7 +10,7 @@ import re
 
 from book_pipeline.ingestion.source import corrected_content
 
-REVIEW_METHOD = 'native_radical_scripts_weight_styles_domains_closing_scripts_and_case_v18'
+REVIEW_METHOD = 'native_radical_scripts_weight_styles_domains_closing_scripts_and_case_v20'
 REVIEW_LIMITS = ('Only single ASCII-letter radicands; native glyphs within the saved '
                  'formula box may be incomplete. Each candidate requires original-page '
                  'comparison. Letter subscripts are checked only in display formulas '
@@ -35,6 +35,8 @@ REVIEW_LIMITS = ('Only single ASCII-letter radicands; native glyphs within the s
                  'per-letter display-box counts; mixed occurrences still require review. '
                  'Explicit multi-letter bracketed function names are compared separately '
                  'using equal complete-name display counts and contained known-font glyphs. '
+                 'Built-in min/max and starred named operators include complex limits and weight; '
+                 'bounded Latin style parsing also accepts balanced bmatrix environments. '
                  'Inline Latin styles compare complete common-box groups, excluding '
                  'letters also present literally in prose; individual inline boxes '
                  'cannot establish a style mismatch. '
