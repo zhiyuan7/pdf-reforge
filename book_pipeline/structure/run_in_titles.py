@@ -77,7 +77,7 @@ def _numbered_label_spans(index, reviewed_pages=(), barriers=(), changed=(), *, 
         mid = lo+match.end() if match else index.prefix[block['indices'][1]+1]
         if (mid == index.prefix[block['indices'][0]+1] and len(atoms)>1
                 and atoms[1]['kind']=='math'
-                and re.fullmatch(_MATH_STAR,atoms[1]['content'].strip())):
+                and re.fullmatch('(?:'+_MATH_STAR+r'|[*∗])',atoms[1]['content'].strip())):
             mid += atoms[1]['length']
         label = split_label or _numbered_label(index.text(lo,mid))
         # A translated introduction can be only a few characters long. Live
@@ -153,6 +153,15 @@ def _numbered_label_spans(index, reviewed_pages=(), barriers=(), changed=(), *, 
                     if atom['kind'] == 'text' and match:
                         row['raised_text_star'] = dict(atom=atom['id'],
                             start=start+match.start(), end=start+match.start()+1)
+                    elif atom['kind'] == 'math' and atom['content'].strip() in {'*','∗'}:
+                        row['raised_math_star'] = atom['id']
+                # A bare math asterisk is not a superscript without reduced,
+                # raised source ink. Never change baseline multiplication.
+                parts = list(index.fragments(lo, mid))
+                last = parts[-1][0]
+                if (last['kind'] == 'math' and last['content'].strip() in {'*','∗'}
+                        and 'raised_math_star' not in row):
+                    continue
                 row.update(_native_run_in_continuation(index,block,following_blocks.get(block['group']),
                     owned,glyphs,page,size,barriers,changed))
                 rows.append(row)

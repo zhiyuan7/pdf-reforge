@@ -200,6 +200,59 @@ class NumberedProseLabelsTests(unittest.TestCase):
                     self.assertNotIn('Bold',body['font'])
                     self.assertAlmostEqual(label['origin'][1],body['origin'][1],delta=1)
 
+    def test_bare_math_star_needs_reduced_raised_native_ink(self):
+        for defect in (None, 'baseline', 'missing', 'edited', 'unreviewed'):
+            with self.subTest(defect=defect), TemporaryDirectory() as directory:
+                root=Path(directory);index=self.index(root,star=True)
+                star=dict(index.atoms[1],content='*',length=1)
+                index=SourceIndex(dict(index.source,atoms=[index.atoms[0],star,index.atoms[-1]]))
+                if defect in ('baseline', 'missing'):
+                    path=root/'different.pdf'
+                    with pymupdf.open() as pdf:
+                        page=pdf.new_page(width=500,height=700)
+                        label='Exercise 4.12'
+                        page.insert_text((40,100),label,fontname='hebo',fontsize=10)
+                        edge=40+pymupdf.get_text_length(label,fontname='hebo',fontsize=10)
+                        if defect=='baseline':page.insert_text((edge+1,100),'*',fontsize=10)
+                        page.insert_text((edge+12,100),'Compute the following quantity.',fontsize=10)
+                        pdf.save(path)
+                    index.source['source_pdf']=str(path)
+                before=deepcopy(index.source)
+                rows=numbered_prose_label_spans(index,[] if defect=='unreviewed' else [1],
+                    changed=['a1'] if defect=='edited' else [])
+                self.assertEqual(len(rows),int(defect is None))
+                if rows:self.assertEqual(rows[0]['raised_math_star'],'a1')
+                self.assertEqual(index.source,before)
+
+    def test_rendered_bare_math_star_preserves_anchor_and_regular_body(self):
+        from book_pipeline.config import executable,load_config
+        from book_pipeline.publishing.latex import write_project
+        from book_pipeline.publishing.compiler import compile_project
+        with TemporaryDirectory() as directory:
+            root=Path(directory);index=self.index(root,star=True)
+            index=SourceIndex(dict(index.source,source_page_count=1,atoms=[index.atoms[0],
+                dict(index.atoms[1],content='*',length=1),index.atoms[-1]]))
+            before=deepcopy(index.source);project=root/'latex'
+            audit=write_project(index,dict(corrections=[],joins=[],exclusions=[],bold_spans=[],
+                reviewed_numbered_label_pages=[1]),[],[],dict(title='Labels',author=''),
+                load_config(),project,sample_mode=True)
+            self.assertTrue(audit['coverage_complete'])
+            result=compile_project(project,{t:executable(t) for t in ['xelatex','latexmk']})
+            self.assertTrue(result['success'],result['log_tail'])
+            self.assertEqual(result['warnings'],[])
+            with pymupdf.open(project/'main.pdf') as pdf:
+                names=pdf.resolve_names();page=pdf[names['source-a0']['page']]
+                chars=[dict(c,size=s['size'],font=s['font']) for b in page.get_text('rawdict')['blocks']
+                       for l in b.get('lines',[]) for s in l['spans'] for c in s['chars']]
+                star=next(c for c in chars if c['c'] in '*∗')
+                label=next(c for c in chars if c['c']=='习');body=next(c for c in chars if c['c']=='计')
+                self.assertLess(star['origin'][1],label['origin'][1]-1)
+                self.assertLess(star['size'],label['size']*.85)
+                self.assertNotIn('Bold',body['font'])
+                self.assertEqual({names['source-'+a]['page'] for a in ('a0','a1','a2')},
+                                 {names['source-a0']['page']})
+            self.assertEqual(index.source,before)
+
     def test_rendered_split_math_label_emphasizes_name_but_keeps_body_regular(self):
         from book_pipeline.config import executable,load_config
         from book_pipeline.publishing.latex import write_project

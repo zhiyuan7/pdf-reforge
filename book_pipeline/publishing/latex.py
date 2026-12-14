@@ -505,6 +505,8 @@ class Renderer:
         self.source_order_layout.extend(prose_labels)
         self.numbered_label_stars = {r['raised_text_star']['atom']:r['raised_text_star']
                                     for r in [*mixed_titles,*prose_labels] if r.get('raised_text_star')}
+        self.numbered_math_stars = {r['raised_math_star'] for r in [*mixed_titles,*prose_labels]
+                                   if r.get('raised_math_star')}
         self.source_styles = decisions.get('source_styles', {})
         self.toc_position = min((e["lo"] for e in decisions["exclusions"] if "original_toc" in e.get("reasons", [e["reason"]])), default=None)
         self.page_footnotes = decisions.get('page_footnotes', [])
@@ -1017,6 +1019,8 @@ class Renderer:
             self.tex_compatibility.append(dict(atom=atom['id'],original=content,rendered=content,
                 evidence=['numbered equation in an inline source node rendered in display math; original equation number retained']))
         if atom["kind"] == "math" and not numbered_inline and not prose_inline:
+            if atom['id'] in self.numbered_math_stars:
+                content = r'{}^{\ast}'
             literal = self.decisions.get('native_math_text', {}).get(atom['id'])
             if literal:
                 return self.external_fragment(atom, lo, hi, escape(literal['text']))
